@@ -396,7 +396,7 @@ pub fn prepare_environments(root: &Path, runtime: &Path, config: &Config) -> Res
                 [
                     "venv",
                     "--python",
-                    "3.11",
+                    config.runtime.python.as_str(),
                     venv.to_str().context("non-UTF8 environment path")?,
                 ],
                 None,
@@ -442,7 +442,7 @@ pub fn prepare_environments(root: &Path, runtime: &Path, config: &Config) -> Res
             [
                 "venv",
                 "--python",
-                "3.11",
+                config.runtime.python.as_str(),
                 venv.to_str().context("non-UTF8 environment path")?,
             ],
             None,

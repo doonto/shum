@@ -6,7 +6,7 @@
 # .venv-nemo isolation (see README.md and flix_fast_README.md).
 #
 # Setup (CPU-only torch, matching the rest of this project):
-#   uv venv --python 3.11 .venv-flix-fast
+#   uv venv --python 3.14 .venv-flix-fast
 #   uv pip install --python .venv-flix-fast/bin/python \
 #       -r flix_fast_requirements.txt \
 #       --extra-index-url https://download.pytorch.org/whl/cpu

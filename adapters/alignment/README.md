@@ -232,17 +232,17 @@ changed in this bounded check.
 ## Runtime dependencies
 
 The explicit runtime manifest is `requirements-cpu.txt`, targeting Linux
-x86_64 and CPython 3.11. It selects the matching official Torch 2.5.1 CPU and
-torchaudio 2.5.1 CPU wheels with published SHA256 hashes, plus pinned direct
+x86_64 and CPython 3.14. It selects the matching official Torch 2.11.0 CPU and
+torchaudio 2.11.0 CPU wheels with published SHA256 hashes, plus pinned direct
 dependencies. This is not a complete transitive lockfile. The earlier mixed
-Torch 2.14/torchaudio 2.11 smoke environment is not an installer recipe.
+Torch 2.14/torchaudio 2.11 smoke environment was never an installer recipe.
 TorchAudio binaries must match Torch's release and CPU build; see the
-[official installation guidance](https://docs.pytorch.org/audio/2.5.0/installation.html).
+[official installation guidance](https://docs.pytorch.org/audio/stable/installation.html).
 
 Install only into a dedicated environment, never the personal ASR environment:
 
 ```sh
-python3.11 -m venv /absolute/new/alignment-environment
+python3.14 -m venv /absolute/new/alignment-environment
 /absolute/new/alignment-environment/bin/python -m pip install \
   -r adapters/alignment/requirements-cpu.txt
 ```
@@ -252,14 +252,25 @@ must declare the actual package versions and installed VAD asset path/hash.
 Missing architecture/API capabilities fail explicitly. Installer compatibility
 and application activation remain separate from this standalone adapter.
 
-For targeted tests, install `requirements-test.txt` instead. The isolated
-CPython 3.11 validation of these manifests passed all 40 adapter tests and
-`pip check`. Installed torchaudio metadata requires `torch==2.5.1`; the CPU
-MMS factory helpers and `functional.forced_align` were available. The adapter
-uses private architecture helpers, so this result does not establish support
-for other TorchAudio releases.
+For targeted tests, install `requirements-test.txt` instead. On CPython 3.14.8
+with these wheels all 180 adapter tests pass; six fixtures skip because their
+package snapshots are absent. The private helpers the worker imports are still
+present in torchaudio 2.11.0: `torchaudio.pipelines._wav2vec2.utils`,
+`torchaudio.models.wav2vec2.utils.import_huggingface._get_config` and
+`functional.forced_align`. The adapter depends on private architecture
+helpers, so a release is verified by running this suite, not assumed.
 
-The same approved 24.499-second public German fixture, saved TDT metadata,
+Runtime parity was measured on the installed private environment. The same
+request (30-second German source, saved TDT anchors, the local MMS and XLSR
+weights, the frozen calibration) produced 78 units under TorchAudio 2.5.1 and
+2.11.0 with identical statuses, proposal intervals and warnings. Character
+scores moved by at most 1.4e-05 in absolute value, and the smallest distance
+from any score to the decision boundary was 1.23. One source of one language
+and one calibration establish compatibility, not general parity: other
+languages, longer sources and recalibration remain unmeasured.
+
+Historical CPython 3.11 / TorchAudio 2.5.1 evidence: the approved
+24.499-second public German fixture, saved TDT metadata,
 frozen calibration and six short controls yielded 42/43 and 44/44 eligible
 units, with all six controls rejected. Eligibility and speech-support regions
 matched the earlier mixed-runtime baseline across all eight source variants.

@@ -125,6 +125,36 @@ pub struct Storage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Runtime {
+    /// Interpreter version `uv venv` selects when an adapter environment is created.
+    /// Existing environments keep the interpreter they were created with.
+    pub python: String,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            python: "3.14".to_owned(),
+        }
+    }
+}
+
+impl Runtime {
+    fn validate(&self) -> Result<()> {
+        let version = &self.python;
+        ensure!(
+            (1..=16).contains(&version.len())
+                && version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())),
+            "runtime.python must be a dotted version such as 3.14 or 3.14.4, not {version:?}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub models: Vec<ModelSpec>,
     pub asr: BTreeMap<String, Adapter>,
@@ -141,6 +171,8 @@ pub struct Config {
     pub quality: crate::quality::Settings,
     #[serde(default)]
     pub storage: Storage,
+    #[serde(default)]
+    pub runtime: Runtime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing: Option<crate::audio::ProcessingPlan>,
     #[serde(skip)]
@@ -306,6 +338,7 @@ impl Config {
         let mut config: Self =
             toml::from_str(&text).with_context(|| format!("invalid config {}", path.display()))?;
         config.quality.validate()?;
+        config.runtime.validate()?;
         let root = path
             .canonicalize()
             .with_context(|| format!("config path {} is unavailable", path.display()))?
@@ -665,6 +698,21 @@ mod tests {
 
     fn example_value() -> toml::Value {
         toml::from_str(include_str!("../shum.example.toml")).unwrap()
+    }
+
+    #[test]
+    fn runtime_python_is_configurable_and_malformed_values_are_rejected() {
+        let mut value = example_value();
+        assert_eq!(load_value(&value).unwrap().runtime.python, "3.14");
+        value["runtime"]["python"] = "3.14.4".into();
+        assert_eq!(load_value(&value).unwrap().runtime.python, "3.14.4");
+        for malformed in ["", "3..14", "3.", ".14", "cpython", "3.14 "] {
+            value["runtime"]["python"] = malformed.into();
+            assert!(load_value(&value).is_err(), "accepted {malformed:?}");
+        }
+        value.as_table_mut().unwrap().remove("runtime");
+        assert_eq!(super::Runtime::default().python, "3.14");
+        assert_eq!(load_value(&value).unwrap().runtime.python, "3.14");
     }
 
     #[test]

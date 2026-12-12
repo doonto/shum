@@ -4,6 +4,12 @@
 # Optional: review_rules = "rules.txt" (domain vocabulary/style for the LLM;
 # cannot override the rule against inventing words).
 
+[runtime]
+# Interpreter that `uv venv` selects when an adapter environment is created.
+# An existing environment keeps the interpreter it was created with; to move
+# one, remove its directory and let setup create it again.
+python = "3.14"
+
 [storage]
 # Completed projects retain source audio, exports and verified compressed diagnostics.
 # Keep true only when editable working checkpoints are required after completion.
