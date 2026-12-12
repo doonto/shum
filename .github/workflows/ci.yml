@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -13,29 +13,32 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2.9.2
-      - uses: actions/setup-node@v7.0.0
-        with:
-          node-version: "26"
-          check-latest: true
-      - uses: actions/setup-python@v7.0.0
-        with:
-          python-version: "3.14"
-          check-latest: true
       - name: Toolchain versions
         run: |
           rustc --version
           cargo --version
-          node --version
-          python --version
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Rust formatting
         run: cargo fmt --all -- --check
       - name: Rust lint
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Rust tests
         run: cargo test --locked
-      - name: Adapter unit tests
+      - name: Minimum supported Rust version
+        run: |
+          toolchain=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          cargo "+$toolchain" build --locked
+
+  adapters:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: ASR and diarization adapter tests
         run: |
           python -m pip install --upgrade pytest numpy onnx
           python -m pytest -q adapters/asr/tests
@@ -43,4 +46,58 @@ jobs:
       - name: Workflow and headless integration tests
         run: |
           cargo build --locked
-          python -m pytest -q tests/test_api_integration.py tests/test_execution_integration.py tests/test_headless.py
+          python -m pytest -q tests/test_api_integration.py tests/test_execution_integration.py \
+            tests/test_headless.py tests/test_conversation_review_integration.py \
+            tests/test_project_storage_integration.py tests/test_review_context_integration.py
+
+  alignment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.0.0
+        with:
+          python-version: "3.14"
+      - name: Install the pinned alignment environment
+        run: |
+          python -m venv /tmp/alignment
+          /tmp/alignment/bin/python -m pip install --upgrade pip
+          /tmp/alignment/bin/python -m pip install -r adapters/alignment/requirements-test.txt
+      - name: Alignment adapter tests
+        run: |
+          cd adapters
+          PYTHONPATH="$PWD" /tmp/alignment/bin/python -m pytest -q alignment/tests
+
+  repository:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: No personal paths or private locators
+        run: |
+          ! grep -rnE '/home/[a-z]|~/shum|@gmail\.com|\.copilot/|session-archives|thr_[a-z0-9]{10}' \
+            --exclude-dir=target --exclude=Cargo.lock \
+            --exclude-dir=.git .
+      - name: Bundled runtime list matches the distribution script
+        run: |
+          python - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          files = re.findall(
+              r'^\s*"(adapters/[^"]+|docs/[^"]+|README\.md|LICENSE|NOTICE|SECURITY\.md|AGENTS\.md|shum\.example\.toml)",?$',
+              Path('src/installation.rs').read_text(),
+              re.MULTILINE,
+          )
+          dist = Path('scripts/build-dist.sh').read_text()
+          missing = [name for name in files if name not in dist and Path(name).name not in dist]
+          if missing:
+              print('Not copied by scripts/build-dist.sh:', *missing, sep='\n  ')
+              sys.exit(1)
+          PY
+      - name: Distribution contents
+        run: |
+          bash scripts/build-dist.sh "$RUNNER_TEMP/dist"
+          test -s "$RUNNER_TEMP/dist/LICENSE"
+          test -s "$RUNNER_TEMP/dist/NOTICE"
+          test -s "$RUNNER_TEMP/dist/runtime/docs/ARCHITECTURE.md"
+          ! find "$RUNNER_TEMP/dist" \( -name '*.gguf' -o -name '*.safetensors' -o -name '*.wav' -o -name '*.mp3' \) | grep -q .
+          ! grep -aFq '/home/' "$RUNNER_TEMP/dist/bin/shum"

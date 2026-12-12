@@ -1,4 +1,26 @@
-# Принципы работы над Shum
+# Working on shum
+
+Policy for changes to this repository. The Russian sections below are the
+normative text; this preamble is a summary for outside contributors.
+
+* Optimise cost and quality of the final transcript, not a number: the old
+  "30 minutes of audio in 10 minutes" target was arbitrary and is not an
+  acceptance criterion.
+* Every computation needs a consumer, or a stated role in correctness,
+  recovery or verification. Do not add stages, copies or context that nothing
+  reads.
+* A model earns its place only by measurable improvement of the final
+  transcript, compared with the same workflow without it on comparable data.
+  Supporting counts, model agreement and internal gates do not prove quality.
+* Distinguish observed results from hypotheses. Where no reference exists, write
+  that the contribution is unconfirmed instead of deleting the model or
+  weakening a check.
+* Private audio, transcripts, models and configuration stay local. Do not
+  invent text, speakers or word timestamps.
+
+The full policy, including the review rules, follows in Russian.
+
+## Принципы работы над Shum
 
 ## Цель оптимизации
 

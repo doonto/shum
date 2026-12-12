@@ -22,8 +22,9 @@ full-duration attention square. The convolution frontend processes bounded
 normalization. The encoder output and TDT decoder remain one complete source
 sequence. Internal compute blocking does not split canonical ASR text.
 
-Development export and verification commands (NeMo is not a production runtime
-dependency):
+Development export and verification commands (maintainer-only; these scripts
+live in the source checkout, are not copied by `scripts/build-dist.sh`, and need
+`torch`, `onnx` and `numpy`. NeMo is not a production runtime dependency):
 
 ```sh
 python scripts/primeline_local_export.py --help

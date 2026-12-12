@@ -296,6 +296,23 @@ fn base_dir_for(spec: &ModelSpec) -> &Path {
     }
 }
 
+/// A revision becomes a single path component and its previous directory may be
+/// removed, so it must be a commit hash or a simple tag. The value can come from
+/// a configuration file or from a remote API response.
+fn validate_revision(revision: &str) -> anyhow::Result<()> {
+    ensure!(
+        !revision.is_empty()
+            && revision.len() <= 64
+            && !revision.starts_with('.')
+            && revision.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                || byte == b'-'
+                || byte == b'_'
+                || byte == b'.'),
+        "invalid model revision {revision:?}: expected a commit hash or a simple tag"
+    );
+    Ok(())
+}
+
 /// Always resolve the latest revision Hugging Face reports for `spec.repo`'s
 /// default branch, download it, and validate it into its own immutable
 /// directory — even if `spec.revision` was already pinned to something
@@ -418,7 +435,14 @@ where
             "unsupported Nemotron revision; install the tested pinned V3 Q8_0 profile"
         );
     }
-    let target = base_dir_for(spec).join(revision);
+    validate_revision(revision)?;
+    let base = base_dir_for(spec);
+    let target = base.join(revision);
+    ensure!(
+        target.parent() == Some(base),
+        "model revision {revision:?} must name one directory below {}",
+        base.display()
+    );
 
     if target.exists() {
         let already_valid = load_manifest(&target)
@@ -810,6 +834,19 @@ mod tests {
         let err =
             check_one_with(&s, |_repo| panic!("must not fetch for an unpinned spec")).unwrap_err();
         assert!(err.to_string().contains("no pinned revision"));
+    }
+
+    #[test]
+    fn revision_must_be_a_single_simple_path_component() {
+        for valid in ["3f1a9bcb611dfeda53fe74fe5f1a3d5701e8023e", "v1.0", "main"] {
+            super::validate_revision(valid).unwrap();
+        }
+        for invalid in ["", "..", ".", "../escape", "a/b", ".hidden", "a b"] {
+            assert!(
+                super::validate_revision(invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
     }
 
     #[test]

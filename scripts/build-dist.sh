@@ -57,7 +57,14 @@ cp adapters/diarization/{main.py,nemotron_worker.py,requirements.txt,README.md} 
 cp adapters/alignment/{__init__.py,worker.py,core.py,backends.py,README.md,requirements-cpu.txt} "$output/runtime/adapters/alignment/"
 cp scripts/provision-nemotron.py "$output/runtime/scripts/"
 cp scripts/{shum_headless.py,onboarding-smoke.sh} "$output/runtime/scripts/"
-cp docs/{USAGE.ru.md,API.md} "$output/runtime/docs/"
+cp docs/{USAGE.ru.md,API.md,ARCHITECTURE.md,BENCHMARKS.md,RESEARCH.md,document-writing.md} "$output/runtime/docs/"
+cp LICENSE NOTICE SECURITY.md AGENTS.md "$output/runtime/"
+cp LICENSE NOTICE "$output/"
+for required in "$output/LICENSE" "$output/NOTICE" "$output/runtime/LICENSE" "$output/runtime/NOTICE" \
+  "$output/runtime/SECURITY.md" "$output/runtime/AGENTS.md" "$output/runtime/docs/ARCHITECTURE.md" \
+  "$output/runtime/docs/BENCHMARKS.md" "$output/runtime/docs/RESEARCH.md" "$output/runtime/docs/document-writing.md"; do
+  [[ -s "$required" ]] || { echo "Missing distribution file: $required" >&2; exit 1; }
+done
 if command -v strip >/dev/null 2>&1; then
   strip --strip-debug "$output/bin/shum"
 fi

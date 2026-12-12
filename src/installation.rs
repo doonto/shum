@@ -42,6 +42,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../scripts/provision-nemotron.py"),
     ),
     ("README.md", include_str!("../README.md")),
+    ("LICENSE", include_str!("../LICENSE")),
+    ("NOTICE", include_str!("../NOTICE")),
+    ("SECURITY.md", include_str!("../SECURITY.md")),
+    ("AGENTS.md", include_str!("../AGENTS.md")),
     (
         "adapters/asr/main.py",
         include_str!("../adapters/asr/main.py"),
@@ -56,6 +60,16 @@ const FILES: &[(&str, &str)] = &[
     ),
     ("docs/USAGE.ru.md", include_str!("../docs/USAGE.ru.md")),
     ("docs/API.md", include_str!("../docs/API.md")),
+    (
+        "docs/ARCHITECTURE.md",
+        include_str!("../docs/ARCHITECTURE.md"),
+    ),
+    ("docs/BENCHMARKS.md", include_str!("../docs/BENCHMARKS.md")),
+    ("docs/RESEARCH.md", include_str!("../docs/RESEARCH.md")),
+    (
+        "docs/document-writing.md",
+        include_str!("../docs/document-writing.md"),
+    ),
     (
         "adapters/asr/primeline_onnx_worker.py",
         include_str!("../adapters/asr/primeline_onnx_worker.py"),

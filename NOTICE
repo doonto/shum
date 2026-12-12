@@ -1,0 +1,65 @@
+# Third-party notices
+
+The MIT license in `LICENSE` covers the source code in this repository. It does
+not cover the model weights, model licenses or Python packages that shum runs.
+No weights, audio or transcripts are stored in this repository and none are
+included in a distribution built by `scripts/build-dist.sh`.
+
+## Model weights
+
+Weights are downloaded by the user from upstream. Their terms are set by
+upstream, not by this project, and some of them are not MIT-compatible for
+redistribution.
+
+| Model | Role | License | Notes |
+| --- | --- | --- | --- |
+| `primeline/parakeet-primeline` | ASR (default) | CC-BY-4.0 | Attribution required. |
+| `Flix-AI/flix-swissgerman-full` | ASR (configurable) | Apache-2.0 | |
+| `Qwen/Qwen3-ASR-1.7B-hf` | ASR (configurable) | Apache-2.0 | |
+| `pyannote/speaker-diarization-community-1` | diarization (pyannote engine) | CC-BY-4.0 | Gated: accept the conditions on Hugging Face and authenticate before download. |
+| `nvidia/Nemotron-3-Diarization` | diarization (Nemotron engine) | OpenMDW-1.1 | Native runtime built by `scripts/provision-nemotron.py`. |
+| `jonatasgrosman/wav2vec2-large-xlsr-53-german` | optional alignment | Apache-2.0 | Optional acoustic fallback. |
+| MMS forced-alignment weights (`torchaudio` MMS_FA) | required by `adapters/alignment` | CC-BY-NC-4.0 | **Non-commercial.** The adapter needs these weights; they are not bundled. Do not redistribute them with a commercial build. |
+
+## Python packages
+
+Each adapter installs its dependencies into its own environment from the
+manifests in `adapters/*/` (`pyproject.toml`/`uv.lock`, `requirements*.txt`).
+Those packages are installed by the user from their own indexes and are not
+redistributed here; their licenses apply directly between the user and each
+package.
+
+## Rust crates
+
+`cargo metadata` reports 226 locked packages. No GPL- or AGPL-only crate is
+among them. The common declarations are:
+
+| Count | SPDX expression |
+| ---: | --- |
+| 131 | `MIT OR Apache-2.0` |
+| 31 | `MIT` |
+| 18 | `Unicode-3.0` |
+| 12 | `Apache-2.0 OR MIT` |
+| 6 | `MIT/Apache-2.0` |
+| 3 | `Apache-2.0 OR ISC OR MIT` |
+| 3 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
+| 2 | `Unlicense OR MIT` |
+| 2 | `ISC` |
+| 2 | `Unlicense/MIT` |
+
+Single occurrences of other permissive expressions include
+`MIT OR Apache-2.0 OR Zlib`, `MIT OR Zlib OR Apache-2.0`,
+`Zlib OR Apache-2.0 OR MIT`, `CC0-1.0 OR MIT-0 OR Apache-2.0`,
+`0BSD OR MIT OR Apache-2.0`, `Apache-2.0 AND ISC`, `BSD-3-Clause`,
+`Apache-2.0`, `Zlib`, `ISC AND (Apache-2.0 OR ISC)`, and
+`CDLA-Permissive-2.0` (`webpki-root-certs`).
+
+`r-efi` declares `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; this project relies
+on the MIT alternative, not on the LGPL one.
+
+## Upstream methods and models referenced by the research notes
+
+The measurement notes in `docs/BENCHMARKS.md` and `docs/RESEARCH.md` describe
+experiments with third-party engines (NeMo, Whisper via CTranslate2 and
+Transformers, ONNX Runtime, llama.cpp and others). Those engines are not
+distributed with shum; their licenses apply to the user's own installation.

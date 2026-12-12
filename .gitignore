@@ -12,3 +12,10 @@
 *.nemo
 *.safetensors
 /shum.toml
+/dist/
+/.shum-dist-staging-*
+/tests/.headless-fixtures/
+*.gguf
+*.onnx
+*.pt
+*.npy

@@ -457,7 +457,7 @@ validation. It is not token-generation speed. ASR estimates use work intervals
 after the first valid inference response; later workers' overlapping lazy
 loading is not independently observable.
 
-Validation note (2026-10-04):
+One-time measurement, not a general benchmark:
 
 Local serialization of the same saved 122 fragments in 16 batches measured
 225,153 legacy bytes versus 102,141 compact bytes, including the new explicit

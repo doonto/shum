@@ -1,8 +1,10 @@
 # Dependency manifest for the isolated pyannote Community-1 diarization adapter.
 # Install with: uv pip install --torch-backend cpu -r requirements.txt
 #
-# Community-1 requires pyannote.audio 4.x. TorchAudio 2.11.0 is the latest
-# published matching Torch release; TorchCodec 0.17 supports Torch >=2.11.
+# Community-1 requires pyannote.audio 4.x. These pins are the pair this adapter
+# was validated with; TorchCodec 0.17 requires Torch >=2.11. The ASR adapter
+# declares a different torch floor (see adapters/asr/pyproject.toml) because it
+# runs in its own environment.
 pyannote.audio>=4.0.7,<5
 torch==2.11.0
 torchaudio==2.11.0

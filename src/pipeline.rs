@@ -5302,7 +5302,7 @@ fn forced_presentation_pairs(
         position += 1;
         while position < tree.len() {
             tree[position] = tree[position].max(value);
-            position += position.isolate_lowest_one();
+            position += position & position.wrapping_neg();
         }
     }
     let mut tree = vec![0; source_len + 1];
@@ -9323,24 +9323,24 @@ mod tests {
     {
         let (scopes, reviewed, units, mut diarization) = phrase_fixture(&[
             (
-                "Ja, ich bin gestern bin ich schon wieder",
+                "Nein, das war gestern und ist schon wieder",
                 &["speaker_2"],
                 Some((55.6, 57.125)),
             ),
-            ("abgerutscht.", &[], Some((57.18, 57.925))),
+            ("passiert.", &[], Some((57.18, 57.925))),
             (
-                "Ja, was ist passiert?",
+                "Ja, was ist geschehen?",
                 &["speaker_1"],
                 Some((58.16, 59.505)),
             ),
-            ("Ich bereue", &[], None),
+            ("Ich bedaure", &[], None),
             (
-                "die ganzen Käufe, die ich getan",
+                "die vielen Ausgaben, die ich gemacht",
                 &["speaker_2"],
                 Some((62.36, 64.145)),
             ),
             ("habe in", &[], None),
-            ("meinem Hoch.", &["speaker_2"], Some((64.48, 65.225))),
+            ("letzten Jahr.", &["speaker_2"], Some((64.48, 65.225))),
         ]);
         // Actual native boundary: the second actor joins for the final four milliseconds
         // of the unresolved suffix, while speaker_2 covers the whole justified envelope.
@@ -9390,8 +9390,8 @@ mod tests {
                 .start_is_scope_boundary
         );
         let text = super::render_turn_utterances(&utterances, &reviewed)?;
-        assert!(text.contains("speaker_2: Ja, ich bin gestern bin ich schon wieder abgerutscht."));
-        assert!(text.contains("[~01:01–01:05] speaker_2: Ich bereue die ganzen Käufe, die ich getan habe in meinem Hoch."));
+        assert!(text.contains("speaker_2: Nein, das war gestern und ist schon wieder passiert."));
+        assert!(text.contains("[~01:01–01:05] speaker_2: Ich bedaure die vielen Ausgaben, die ich gemacht habe in letzten Jahr."));
         assert_eq!(serde_json::to_vec(&scopes)?, original_scopes);
         assert_eq!(serde_json::to_vec(&reviewed)?, original_review);
         assert_eq!(units, original_units);
@@ -9402,11 +9402,11 @@ mod tests {
     fn presentation_attaches_prefix_interior_suffix_and_coalesces_continuous_actor()
     -> anyhow::Result<()> {
         let (scopes, reviewed, units, native) = phrase_fixture(&[
-            ("Ich bereue", &[], None),
-            ("die Käufe", &["actor"], Some((1.0, 2.0))),
-            ("in meinem", &[], None),
-            ("Hoch", &["actor"], Some((2.2, 3.0))),
-            ("noch heute.", &[], None),
+            ("Ich bedaure", &[], None),
+            ("die Ausgaben", &["actor"], Some((1.0, 2.0))),
+            ("im letzten", &[], None),
+            ("Jahr", &["actor"], Some((2.2, 3.0))),
+            ("bis heute.", &[], None),
             ("Das bleibt.", &["actor"], Some((3.3, 4.0))),
         ]);
         let utterances = super::project_turn_utterances(&scopes, &reviewed, &units, &native, &[])?;
@@ -9421,7 +9421,7 @@ mod tests {
         }
         assert!(
             super::render_turn_utterances(&utterances, &reviewed)?
-                .contains("Ich bereue die Käufe in meinem Hoch noch heute. Das bleibt.")
+                .contains("Ich bedaure die Ausgaben im letzten Jahr bis heute. Das bleibt.")
         );
         assert!(
             super::render_turn_utterances(&utterances, &reviewed)?.starts_with("[Unknown time]")
@@ -9557,13 +9557,13 @@ mod tests {
             ),
             ("und Herren,", &[], None),
             (
-                "Ja, ich bin gestern bin ich schon wieder",
+                "Nein, das war gestern und ist schon wieder",
                 &["speaker_2"],
                 Some((55.6, 57.125)),
             ),
-            ("abgerutscht.", &[], Some((57.18, 57.925))),
+            ("passiert.", &[], Some((57.18, 57.925))),
             (
-                "Ja, was ist passiert?",
+                "Ja, was ist geschehen?",
                 &["speaker_1"],
                 Some((58.16, 59.505)),
             ),
@@ -9593,7 +9593,7 @@ mod tests {
         assert_eq!(groups[2].speakers, ["speaker_1"]);
         let text = super::render_turn_utterances(&groups, &reviewed)?;
         assert!(text.contains("?: Gestern Sie, meine Damen und Herren,"));
-        assert!(text.contains("speaker_2: Ja, ich bin gestern bin ich schon wieder abgerutscht."));
+        assert!(text.contains("speaker_2: Nein, das war gestern und ist schon wieder passiert."));
         assert!(!text.contains("speaker_2: und Herren,"));
         assert_eq!(serde_json::to_vec(&scopes)?, original);
         Ok(())
@@ -9781,7 +9781,7 @@ mod tests {
         let (scopes, reviewed, units, _) = phrase_fixture(&[
             ("Ich habe gekauft", &["actor"], Some((66.46, 67.825))),
             ("habe in", &[], None),
-            ("meinem Hoch.", &["actor"], Some((68.86, 69.485))),
+            ("letzten Jahr.", &["actor"], Some((68.86, 69.485))),
         ]);
         let native = super::Diarization {
             turns: vec![super::Turn {
@@ -10865,7 +10865,7 @@ mod tests {
         bytes.extend_from_slice(&32000u32.to_le_bytes());
         bytes.resize(32044, 0);
         fs::write(&wav, bytes)?;
-        let text = "Ich bereue Käufe";
+        let text = "Ich bedaure Käufe";
         let source_ref = a::SourceRef {
             source_id: "recognition".into(),
             chunk_index: 0,
@@ -10907,8 +10907,8 @@ mod tests {
             "token_text_mapping": {"status": "exact", "range_unit": "utf8_bytes"},
             "tokens": [
                 {"token": "Ich ", "text_byte_range": [0,4], "emission_seconds": 0.1},
-                {"token": "bereue ", "text_byte_range": [4,11], "emission_seconds": 0.4},
-                {"token": "Käufe", "text_byte_range": [11,17], "emission_seconds": 0.7},
+                {"token": "bedaure ", "text_byte_range": [4,12], "emission_seconds": 0.4},
+                {"token": "Käufe", "text_byte_range": [12,18], "emission_seconds": 0.7},
             ]
         });
         super::write_json(&metadata_path, &metadata)?;

@@ -180,7 +180,7 @@ def test_aligned_conversation_archive_retains_source_linked_export(installation)
     project = Path(layout["projects"]) / "conversation-archive"
     exported = json.loads(Path(response["result"]["exports"]["json"]).read_text())
     assert exported["review_contract"] == "conversation-v2"
-    assert exported["reviewed"]["turns"][0]["text"] == "Ich bereue die Käufe."
+    assert exported["reviewed"]["turns"][0]["text"] == "Ich bedaure die Ausgaben."
     assert [i for turn in exported["reviewed"]["turns"] for i in turn["source_ids"]] == [
         scope["index"] for scope in exported["scopes"]]
     assert not (project / "alignments").exists() and not (project / "alignment.json").exists()

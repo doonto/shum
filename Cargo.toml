@@ -2,6 +2,16 @@
 name = "shum"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "CPU-first transcription orchestrator with diarization, alignment and LLM review"
+license = "MIT"
+repository = "https://github.com/doonto/shum"
+readme = "README.md"
+keywords = ["transcription", "asr", "diarization", "speech", "cpu"]
+categories = ["command-line-utilities", "multimedia::audio"]
+# The binary embeds Python adapters and documentation, so a crate would ship an
+# incomplete runtime. Release artifacts come from scripts/build-dist.sh.
+publish = false
 
 [dependencies]
 anyhow = "1.0.104"

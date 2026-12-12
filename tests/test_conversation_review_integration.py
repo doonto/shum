@@ -80,17 +80,17 @@ def turn(ss,text=None,speakers=None):
             'language':'de','issues':[]}
 turns=[turn([s]) for s in sources]
 if mode=='phrase':
-    turns=[turn(sources[:3],'Ich bereue die Käufe.', ['speaker_1']),
-           turn(sources[3:6],'In meinem Urlaub.', ['speaker_1']),
+    turns=[turn(sources[:3],'Ich bedaure die Ausgaben.', ['speaker_1']),
+           turn(sources[3:6],'Im letzten Jahr.', ['speaker_1']),
            turn(sources[6:],'Das bleibt unklar.', [])]
     for t in turns:t['speaker_basis']='Constructed semantic hypothesis from adjacent sentences.'
     turns[-1]['issues']=[{'kind':'uncertain_speaker','source_ids':turns[-1]['source_ids'],'reason':'No defensible actor hypothesis.'}]
     turns[0]['issues']=[{'kind':'uncertain_text','source_ids':[sources[1]['id']],'reason':'Article retained as a textual hypothesis.'}]
 elif mode=='change':
-    turns=[turn(sources,'Ich habe 3 Käufe bereut.', ['speaker_1'])]
+    turns=[turn(sources,'Ich habe 3 Ausgaben bereut.', ['speaker_1'])]
     turns[0]['speaker_basis']='Synthetic semantic continuity.'
 elif mode=='missing_basis':
-    turns=[turn(sources,'Ich habe die Käufe nicht bereut.', ['speaker_1'])]
+    turns=[turn(sources,'Ich habe die Ausgaben nicht bereut.', ['speaker_1'])]
 elif mode=='unrecoverable':
     turns=[turn(sources,'', [])]
     turns[0]['issues']=[{'kind':'unrecoverable_text','source_ids':ids,'reason':'Explicitly no usable text hypothesis.'}]
@@ -118,7 +118,7 @@ if crash:raise SystemExit(23)
 
 
 def conversation_config(root, layout, texts=None, *, mode="echo", capture=True, block_seconds=4.0):
-    texts = texts or ["Ich bereue die Käufe", "In meinem die Urlaub", "Das bleibt die unklar"]
+    texts = texts or ["Ich bedaure die Ausgaben", "Im letzten die Jahr", "Das bleibt die unklar"]
     config = mock_config(root, layout, roles=("primeline",))
     artifact = root / "synthetic-onnx-artifact"
     artifact.mkdir()
@@ -262,7 +262,7 @@ def test_complete_phrase_monologue_unknown_and_original_evidence(installation):
     export, txt = read_export(response)
     assert export["review_contract"] == "conversation-v2"
     assert export["schema_version"] == 4
-    assert "Ich bereue die Käufe. In meinem Urlaub." in txt
+    assert "Ich bedaure die Ausgaben. Im letzten Jahr." in txt
     assert "Das bleibt unklar." in txt
     assert "[Gap]" not in txt and "[неразборчиво]" not in txt
     turns = export["reviewed"]["turns"]
@@ -330,7 +330,7 @@ def test_number_and_negation_edit_is_advisory_not_rejected(installation):
     response, code = start(env, config, source)
     assert code == 0 and response["result"]["outcome"] == "complete", response
     export, txt = read_export(response)
-    assert "Ich habe 3 Käufe bereut." in txt and "[Gap]" not in txt
+    assert "Ich habe 3 Ausgaben bereut." in txt and "[Gap]" not in txt
     diagnostics = {issue["kind"]: issue for issue in export["diagnostics"]}
     assert diagnostics["number_changed"]["before"] == ["2"]
     assert diagnostics["number_changed"]["after"] == ["3"]
@@ -455,7 +455,7 @@ def test_changed_speaker_without_basis_preserves_model_text_and_ownership(instal
     assert code == 0 and response["result"]["outcome"] == "complete", response
     exported, text = read_export(response)
     reviewed = exported["reviewed"]["turns"][0]
-    assert reviewed["text"] == "Ich habe die Käufe nicht bereut."
+    assert reviewed["text"] == "Ich habe die Ausgaben nicht bereut."
     assert reviewed["speakers"] == ["speaker_1"]
     assert reviewed["issues"] == []
     assert reviewed["text"] in text and "[неразборчиво]" not in text

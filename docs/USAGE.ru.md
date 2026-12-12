@@ -861,5 +861,5 @@ checkpoints прежнего ASR сохраняют свою прежнюю ид
 разрешения. Старые derived exports и source checkpoint не удаляются.
 
 Воспроизводимый export и проверки описаны в
-[primeLine ONNX](../adapters/asr/primeline_onnx_README.md). Результаты и ограничения:
-[DIARIZATION-STUDY.md](DIARIZATION-STUDY.md).
+[primeLine ONNX](../adapters/asr/primeline_onnx_README.md). Измеренные результаты
+и их ограничения: [BENCHMARKS.md](BENCHMARKS.md).

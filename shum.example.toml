@@ -92,8 +92,6 @@ threads = 6
 program = "adapters/asr/.venv-qwen/bin/python"
 script = "adapters/asr/main.py"
 threads = 6
-# Experimental shared GGUF server: see adapters/asr/README.md for the
-# *original* Qwen model revision, pinned GGUF hashes and required args.
 # max_in_flight = 4
 
 # To use only one model, remove the other ASR [[models]] and [asr.ID] entries,

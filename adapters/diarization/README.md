@@ -107,10 +107,6 @@ the JSON file it writes.
 
 ## Guarantees
 
-The ongoing CPU speed, quality, and result-delivery investigation is tracked
-in the [diarization study state](../../docs/DIARIZATION-STUDY.md). It records
-acceptance gates, prior evidence, unresolved work, and safe continuation.
-
 * **Offline**: sets `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`,
   `HF_DATASETS_OFFLINE=1` before any network-capable library is imported, so
   any accidental attempt to reach the network fails loudly instead of
