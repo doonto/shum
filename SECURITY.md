@@ -9,7 +9,8 @@ versions.
 ## Reporting a vulnerability
 
 Report privately through GitHub's *Report a vulnerability* form on this
-repository, or by e-mail to the maintainer address in the commit metadata.
+repository. Do not send reports to an address taken from a commit: the
+commit identity is a noreply GitHub address.
 Do not open a public issue for a vulnerability that is not yet fixed. A useful
 report includes the version, the configuration shape (which adapters, which
 provider), the command, and the smallest input that reproduces the problem.
