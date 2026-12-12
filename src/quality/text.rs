@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::pipeline::{Hypothesis, repeated_fourgram_fraction};
+use crate::core::Hypothesis;
+use crate::pipeline::repeated_fourgram_fraction;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -584,7 +585,7 @@ pub fn analyze_resources(events: &[Value]) -> Result<ResourceReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::WordSpan;
+    use crate::core::WordSpan;
     use serde_json::json;
 
     fn hypothesis(text: &str) -> Hypothesis {

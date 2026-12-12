@@ -756,7 +756,7 @@ mod tests {
     fn alignment_paths_resolve_and_capture_roles_are_known_and_unique() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("alignment")).unwrap();
-        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+        for name in crate::installation::ALIGNMENT_MODULES {
             std::fs::write(root.path().join("alignment").join(name), "pass").unwrap();
         }
         let resource = serde_json::json!({"sha256":"a".repeat(64)});

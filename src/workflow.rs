@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::Config,
-    execution,
+    core, execution,
     pipeline::{self, JobManifest},
 };
 
@@ -336,13 +336,13 @@ impl AlignmentIdentity {
         );
         let package = config.package_root.join("alignment");
         let mut code = BTreeMap::new();
-        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+        for name in crate::installation::ALIGNMENT_MODULES {
             let path = package.join(name);
             ensure!(path.is_file(), "alignment package lacks {name}");
-            code.insert(name, pipeline::hash_file(&path)?);
+            code.insert(name, crate::installation::artifact_sha256(&path)?);
         }
         Ok(Self {
-            package_sha256: digest(&code)?,
+            package_sha256: alignment_package_digest(&code)?,
             resources,
             capture_tdt_roles: config.capture_tdt_roles.clone(),
         })
@@ -515,6 +515,12 @@ fn digest(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
 }
 
+/// Content digest of the alignment package module map. It names the modules and
+/// their bytes only, so unrelated release files and artifact locations stay out.
+pub(crate) fn alignment_package_digest(code: &BTreeMap<&str, String>) -> Result<String> {
+    digest(code)
+}
+
 pub(crate) fn output_paths(project: &Path, step: &str, exports: &ExportPaths) -> Vec<PathBuf> {
     match step {
         "audio" => vec![project.join("audio.wav")],
@@ -577,7 +583,7 @@ fn tree_hash_with_emissions(
                 continue;
             }
             hash.update(path.strip_prefix(root)?.to_string_lossy().as_bytes());
-            hash.update(pipeline::hash_file(&path)?.as_bytes());
+            hash.update(core::hash_file(&path)?.as_bytes());
             count += 1;
         }
     }
@@ -875,20 +881,20 @@ fn validate_legacy(
                     })
             })
         }),
-        "diarization" => serde_json::from_slice::<pipeline::Diarization>(
+        "diarization" => serde_json::from_slice::<core::Diarization>(
             &fs::read(project.join("diarization.json")).unwrap_or_default(),
         )
         .is_ok_and(|dia| {
             crate::audio::duration(input)
-                .is_ok_and(|duration| pipeline::validate_diarization(&dia, duration).is_ok())
+                .is_ok_and(|duration| core::validate_diarization(&dia, duration).is_ok())
         }),
         s if s.starts_with("asr:") => chunks().is_ok_and(|items| {
             items.iter().enumerate().all(|(i, c)| {
                 let path = project
                     .join(step.strip_prefix("asr:").unwrap())
                     .join(format!("{i:05}.json"));
-                serde_json::from_slice::<pipeline::Hypothesis>(&fs::read(path).unwrap_or_default())
-                    .is_ok_and(|hyp| pipeline::validate_hypothesis(&hyp, c.end - c.start).is_ok())
+                serde_json::from_slice::<core::Hypothesis>(&fs::read(path).unwrap_or_default())
+                    .is_ok_and(|hyp| core::validate_hypothesis(&hyp, c.end - c.start).is_ok())
             })
         }),
         "review-flags" => serde_json::from_slice::<Vec<serde_json::Value>>(
@@ -991,7 +997,7 @@ impl Project {
             .canonicalize()
             .context("project input is unavailable")?;
         ensure!(
-            pipeline::hash_file(&input)? == *hash,
+            core::hash_file(&input)? == *hash,
             "project input content changed"
         );
         let path = state_path(&root);
@@ -1612,7 +1618,7 @@ pub fn status(project: &Path) -> Result<ProjectStatus> {
             let retained = project
                 .join("retained-audio")
                 .join(format!("{stem}.{extension}"));
-            if retained.is_file() && pipeline::hash_file(&retained)? == state.input_sha256 {
+            if retained.is_file() && core::hash_file(&retained)? == state.input_sha256 {
                 state.input = retained;
             }
         }
@@ -1810,7 +1816,7 @@ pub(crate) fn compacted_outcome(
     }
     if let Some(input) = input {
         ensure!(
-            pipeline::hash_file(input)? == state.input_sha256,
+            core::hash_file(input)? == state.input_sha256,
             "replacement input differs from the project's original audio"
         );
     }
@@ -1843,7 +1849,7 @@ pub fn resume(config: &Config, project: &Path, sequential_asr: bool) -> Result<O
         .canonicalize()
         .context("project input is unavailable")?;
     ensure!(
-        pipeline::hash_file(&input)? == state.input_sha256,
+        core::hash_file(&input)? == state.input_sha256,
         "project input changed; restore original content before resuming"
     );
     pipeline::transcribe_outcome(config, &input, project, sequential_asr)
@@ -1863,7 +1869,7 @@ pub fn resume_with_input(
         .canonicalize()
         .context("replacement input is unavailable")?;
     ensure!(
-        pipeline::hash_file(&input)? == state.input_sha256,
+        core::hash_file(&input)? == state.input_sha256,
         "replacement input differs from the project's original audio"
     );
     pipeline::transcribe_outcome(config, &input, project, sequential_asr)
@@ -1885,7 +1891,7 @@ pub fn resume_with_language(
         .canonicalize()
         .context("project input is unavailable; supply --input with identical content")?;
     ensure!(
-        pipeline::hash_file(&input)? == state.input_sha256,
+        core::hash_file(&input)? == state.input_sha256,
         "replacement input differs from the project's original audio"
     );
     pipeline::transcribe_selected_with_language(
@@ -1940,7 +1946,7 @@ pub fn rerun_with_language(
         .canonicalize()
         .context("project input is unavailable")?;
     ensure!(
-        pipeline::hash_file(&input)? == state.input_sha256,
+        core::hash_file(&input)? == state.input_sha256,
         "project input changed; restore original content before rerunning"
     );
     if language.is_some() {
@@ -2019,7 +2025,7 @@ pub fn run_stage_with_language(
             .canonicalize()
             .context("project input is unavailable; supply --input with identical content")?;
         ensure!(
-            pipeline::hash_file(&path)? == state.input_sha256,
+            core::hash_file(&path)? == state.input_sha256,
             "replacement input differs from the project's original audio"
         );
         path
@@ -2119,7 +2125,7 @@ mod tests {
             .collect();
         let manifest = JobManifest {
             schema_version: 1,
-            input_sha256: pipeline::hash_file(&input).unwrap(),
+            input_sha256: core::hash_file(&input).unwrap(),
             models,
             asr: ["primeline", "flix", "qwen"]
                 .iter()
@@ -2322,12 +2328,10 @@ mod tests {
     fn operational_alignment_upgrade_preserves_only_exact_compatible_checkpoints() {
         let (path, _, mut manifest) = fixture();
         let mut installed = alignment_identity();
-        installed.package_sha256 =
-            "0f47cfcef688f173c2250e9e084a11b41d28778c2fc8d92c2fce88c16987c1d1".into();
+        installed.package_sha256 = crate::utterance_pipeline::CONTRACT_FIXED_PACKAGE.into();
         let saved = fingerprints_for_mode(&manifest, Some(&installed)).unwrap();
         let mut current = installed.clone();
-        current.package_sha256 =
-            "9638b215df734e5392ee017af3362b799406f3bdf32b2fa8f30049ca373967ee".into();
+        current.package_sha256 = crate::utterance_pipeline::PROGRESS_PACKAGE.into();
         assert_eq!(
             checkpoint_fingerprints(&manifest, Some(&current), Some(&saved["alignment"])).unwrap(),
             saved
@@ -2503,13 +2507,70 @@ mod tests {
         };
         let identity = AlignmentIdentity::from_config(&config).unwrap();
         let mut expected = BTreeMap::new();
-        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+        for name in crate::installation::ALIGNMENT_MODULES {
             expected.insert(
                 name,
-                pipeline::hash_file(&config.package_root.join("alignment").join(name)).unwrap(),
+                core::hash_file(&config.package_root.join("alignment").join(name)).unwrap(),
             );
         }
         assert_eq!(identity.package_sha256, digest(&expected).unwrap());
+    }
+
+    fn alignment_resources(root: &Path) -> PathBuf {
+        let path = root.join("resources.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&alignment_identity().resources).unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn alignment_identity_comes_from_embedded_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = crate::installation::publish_runtime(root.path()).unwrap();
+        let config = crate::config::Alignment {
+            program: "python3".into(),
+            package_root: runtime.join("adapters"),
+            resources: alignment_resources(root.path()),
+            capture_tdt_roles: vec![],
+        };
+        let identity = AlignmentIdentity::from_config(&config).unwrap();
+        assert_eq!(
+            identity.package_sha256,
+            crate::installation::embedded_alignment_digest().unwrap()
+        );
+        fs::write(
+            runtime.join("adapters/alignment/core.py"),
+            b"# edited by an operator\n",
+        )
+        .unwrap();
+        let error = AlignmentIdentity::from_config(&config).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("repair_runtime"),
+            "the edited bundle must name the repair instruction"
+        );
+    }
+
+    #[test]
+    fn alignment_identity_is_stable_across_unrelated_release_files() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = crate::installation::publish_runtime(root.path()).unwrap();
+        let config = crate::config::Alignment {
+            program: "python3".into(),
+            package_root: runtime.join("adapters"),
+            resources: alignment_resources(root.path()),
+            capture_tdt_roles: vec![],
+        };
+        let original = AlignmentIdentity::from_config(&config).unwrap();
+        fs::write(
+            runtime.join("adapters/asr/main.py"),
+            b"# unrelated release edit\n",
+        )
+        .unwrap();
+        fs::write(runtime.join("README.md"), b"# unrelated release note\n").unwrap();
+        assert_eq!(original, AlignmentIdentity::from_config(&config).unwrap());
     }
 
     #[test]
@@ -2517,7 +2578,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let package = root.path().join("alignment");
         fs::create_dir(&package).unwrap();
-        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+        for name in crate::installation::ALIGNMENT_MODULES {
             fs::write(package.join(name), b"pass").unwrap();
         }
         let resources_path = root.path().join("resources.json");
@@ -2585,7 +2646,7 @@ mod tests {
     fn optional_alignment_backends_absent_and_null_have_same_identity() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("alignment")).unwrap();
-        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+        for name in crate::installation::ALIGNMENT_MODULES {
             fs::write(root.path().join("alignment").join(name), b"pass").unwrap();
         }
         let resources_path = root.path().join("resources.json");

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::Alignment;
-use crate::pipeline::Hypothesis;
+use crate::core::Hypothesis;
 use crate::process::{self, TaskContext};
 use crate::speaker_attribution::{
     AcousticInterval, AlignedTextUnit, AsrSource, SourceRef, WorkerAlignmentOutput,
@@ -18,17 +18,26 @@ use crate::speaker_attribution::{
 
 pub(crate) const CANONICAL_ASSEMBLY_CACHE_VERSION: &str = "regular-activity-actor-barriers-v2";
 
-const CONTRACT_FIXED_PACKAGE: &str =
+// Recorded release identities. They are migration data for the predecessor
+// table below, not inputs to the current identity: that identity is derived
+// from the adapter bytes compiled into the binary (installation::artifact_sha256).
+pub(crate) const CONTRACT_FIXED_PACKAGE: &str =
     "0f47cfcef688f173c2250e9e084a11b41d28778c2fc8d92c2fce88c16987c1d1";
-const PROFILE_PACKAGE: &str = "5660b64fe29ae5bd0126a3262c9d3e9eb62097d27ec76247cb3323e64156eb81";
-const PROGRESS_PACKAGE: &str = "9638b215df734e5392ee017af3362b799406f3bdf32b2fa8f30049ca373967ee";
-const TELEMETRY_PACKAGE: &str = "b2b6477fedaa9d4f567cc936a05f63d8459384490931c59df068e194bba3fc1c";
-const INLINE_BATCH_PACKAGE: &str =
+pub(crate) const PROFILE_PACKAGE: &str =
+    "5660b64fe29ae5bd0126a3262c9d3e9eb62097d27ec76247cb3323e64156eb81";
+pub(crate) const PROGRESS_PACKAGE: &str =
+    "9638b215df734e5392ee017af3362b799406f3bdf32b2fa8f30049ca373967ee";
+pub(crate) const TELEMETRY_PACKAGE: &str =
+    "b2b6477fedaa9d4f567cc936a05f63d8459384490931c59df068e194bba3fc1c";
+pub(crate) const INLINE_BATCH_PACKAGE: &str =
     "d821dbed6c7826858acdd980e03a31d9376d4a4c6e75fa6f9f210ee864e470b1";
-const SOURCE_RANGE_PACKAGE: &str =
+pub(crate) const SOURCE_RANGE_PACKAGE: &str =
     "caa2ffab35f39c955019b417c74da20e4d74542b30f3c03c6a08c06bb1647bae";
-const EXACT_RANGE_EDGE_PACKAGE: &str =
+pub(crate) const EXACT_RANGE_EDGE_PACKAGE: &str =
     "c749d6e16bea3a2cb62dbf0ecfe4802a66ef81cfc6a5ee74e2b0f07404d37b41";
+// Produced by the stage-protocol release: alignment `--serve` plus the session split.
+pub(crate) const PROTOCOL_PERSISTENT_PACKAGE: &str =
+    "44f6749427688fe5ea5609e626c429b4ed1c1f1458bfebeb46e5fd742d5c6276";
 
 // Only exact, directed upgrades with checked canonical-output parity preserve saved results.
 pub(crate) fn alignment_package_predecessors(current: &str) -> &'static [&'static str] {
@@ -50,8 +59,25 @@ pub(crate) fn alignment_package_predecessors(current: &str) -> &'static [&'stati
             INLINE_BATCH_PACKAGE,
         ],
         EXACT_RANGE_EDGE_PACKAGE => &[SOURCE_RANGE_PACKAGE],
+        PROTOCOL_PERSISTENT_PACKAGE => &[
+            CONTRACT_FIXED_PACKAGE,
+            PROFILE_PACKAGE,
+            PROGRESS_PACKAGE,
+            TELEMETRY_PACKAGE,
+            INLINE_BATCH_PACKAGE,
+            SOURCE_RANGE_PACKAGE,
+            EXACT_RANGE_EDGE_PACKAGE,
+        ],
         _ => &[],
     }
+}
+
+/// The range-selection cache contract started at the edge release. A later
+/// release inherits it only through a proven predecessor edge, never by naming
+/// the live package here.
+fn inherits_selection_cache_contract(package: &str) -> bool {
+    package == EXACT_RANGE_EDGE_PACKAGE
+        || alignment_package_predecessors(package).contains(&EXACT_RANGE_EDGE_PACKAGE)
 }
 
 fn compatible_chunk_fingerprint(value: &Value, saved: &str) -> Result<bool> {
@@ -173,6 +199,52 @@ fn exact_range_edge_upgrade_preserves_only_bound_predecessor() -> Result<()> {
         *changed.pointer_mut(pointer).unwrap() = json!("changed");
         assert!(!compatible_chunk_fingerprint(&changed, &saved)?);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_saved_edge_fingerprint_is_accepted_by_the_protocol_release() -> Result<()> {
+    let mut value = json!({
+        "alignment": {"package_sha256": PROTOCOL_PERSISTENT_PACKAGE,
+            "resources": {"mms": {"sha256": "weights"}, "score_boundary": -4.0},
+            "capture_tdt_roles": ["primeline"]},
+        "request": {"audio": {"sha256": "audio"}, "sources": ["canonical"]},
+        "chunk_index": 0, "recording_language": "de", "vad_options": {"threshold": 0.5}
+    });
+    let mut edge = value.clone();
+    edge["alignment"]["package_sha256"] = json!(EXACT_RANGE_EDGE_PACKAGE);
+    let saved = digest(&serde_json::to_vec(&edge)?);
+    assert!(compatible_chunk_fingerprint(&value, &saved)?);
+    let chain = alignment_package_predecessors(PROTOCOL_PERSISTENT_PACKAGE);
+    assert_eq!(
+        chain,
+        &[
+            CONTRACT_FIXED_PACKAGE,
+            PROFILE_PACKAGE,
+            PROGRESS_PACKAGE,
+            TELEMETRY_PACKAGE,
+            INLINE_BATCH_PACKAGE,
+            SOURCE_RANGE_PACKAGE,
+            EXACT_RANGE_EDGE_PACKAGE,
+        ]
+    );
+    assert_eq!(chain.last(), Some(&EXACT_RANGE_EDGE_PACKAGE));
+    for earlier in [
+        PROTOCOL_PERSISTENT_PACKAGE,
+        SOURCE_RANGE_PACKAGE,
+        INLINE_BATCH_PACKAGE,
+    ] {
+        assert!(
+            alignment_package_predecessors(earlier).last() != Some(&PROTOCOL_PERSISTENT_PACKAGE)
+        );
+        assert!(!alignment_package_predecessors(earlier).contains(&PROTOCOL_PERSISTENT_PACKAGE));
+    }
+    value["alignment"]["package_sha256"] = json!(PROTOCOL_PERSISTENT_PACKAGE);
+    assert!(!compatible_chunk_fingerprint(
+        &edge,
+        &digest(&serde_json::to_vec(&value)?)
+    )?);
     Ok(())
 }
 
@@ -902,7 +974,11 @@ fn prepare_chunk(
         );
         if cache.fingerprint == fingerprint
             || ((selection.is_none()
-                || batch.alignment["package_sha256"] == EXACT_RANGE_EDGE_PACKAGE)
+                || inherits_selection_cache_contract(
+                    batch.alignment["package_sha256"]
+                        .as_str()
+                        .unwrap_or_default(),
+                ))
                 && compatible_chunk_fingerprint(
                     &serde_json::to_value(&fingerprint_value)?,
                     &cache.fingerprint,
@@ -993,7 +1069,7 @@ fn finish_chunk(
     }
     let cached = prepared.cached_output_sha256.is_some();
     if !cached {
-        crate::pipeline::write_json(
+        crate::core::write_json(
             &prepared.cache_path,
             &CacheIdentity {
                 schema_version: 1,
@@ -1113,7 +1189,7 @@ pub fn align_selected_chunks(
                 output: &chunk.output_path,
             })
             .collect();
-        crate::pipeline::write_json(
+        crate::core::write_json(
             &batch_path,
             &BatchRequest {
                 schema_version: 2,
@@ -1392,7 +1468,9 @@ mod tests {
         };
         assert_eq!(
             crate::workflow::AlignmentIdentity::from_config(&settings)?.package_sha256,
-            PROGRESS_PACKAGE
+            workflow["alignment"]["package_sha256"]
+                .as_str()
+                .context("fixture workflow lacks the alignment package identity")?
         );
         // Bind unchanged checked bytes to the exact old request without executing a model.
         let old_batch = BatchContext::capture(&settings)?;
@@ -1403,15 +1481,17 @@ mod tests {
             fingerprint: old.fingerprint,
             output_sha256: digest(&original_bytes),
         };
-        crate::pipeline::write_json(&old.cache_path, &saved)?;
+        crate::core::write_json(&old.cache_path, &saved)?;
         let old_checkpoint = fs::read(&old.cache_path)?;
         let old_request_path = temp.path().join("00000.request.json");
-        crate::pipeline::write_json(&old_request_path, &old.request)?;
+        crate::core::write_json(&old_request_path, &old.request)?;
         let old_request = fs::read(&old_request_path)?;
         settings.package_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("adapters");
+        // The developer tree provides the bytes compiled into this build; derive
+        // the expected identity from `installation::FILES`, never from a literal.
         assert_eq!(
             crate::workflow::AlignmentIdentity::from_config(&settings)?.package_sha256,
-            INLINE_BATCH_PACKAGE
+            crate::installation::embedded_alignment_digest()?
         );
         let result = align_chunk(&settings, input, None)?;
         assert!(result.cached);
@@ -1478,7 +1558,7 @@ mod tests {
             for (step, stage) in &mut predecessor_status.stages {
                 stage.fingerprint = fingerprints[step].clone();
             }
-            crate::pipeline::write_json(&temp.path().join("workflow.json"), &predecessor_status)?;
+            crate::core::write_json(&temp.path().join("workflow.json"), &predecessor_status)?;
             let project = crate::workflow::Project::open_with_alignment(
                 temp.path(),
                 &saved.input,
@@ -1766,8 +1846,7 @@ mod tests {
             .parent()
             .context("public fixture has no parent")?
             .join("de/native.turns.json");
-        let native: crate::pipeline::Diarization =
-            serde_json::from_slice(&fs::read(&native_path)?)?;
+        let native: crate::core::Diarization = serde_json::from_slice(&fs::read(&native_path)?)?;
         let assembly = attribution::assemble(
             &sources,
             &aligned,
@@ -2013,6 +2092,57 @@ for ordinal, entry in enumerate(entries):
         })
     }
 
+    fn live_alignment_settings() -> (tempfile::TempDir, Alignment) {
+        let temp = tempfile::tempdir().unwrap();
+        let resources = temp.path().join("resources.json");
+        fs::write(
+            &resources,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "mms": {"sha256": "a".repeat(64), "revision": "pinned", "files": {}},
+                "vad": {"sha256": "b".repeat(64), "revision": "pinned", "files": {}},
+                "score_boundary": -4.0,
+                "calibration": {"provenance": "frozen controls"},
+                "language_codes": {},
+                "runtime_packages": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let settings = Alignment {
+            program: "python3".into(),
+            package_root: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("adapters"),
+            resources,
+            capture_tdt_roles: Vec::new(),
+        };
+        (temp, settings)
+    }
+
+    #[test]
+    fn selection_contract_follows_the_predecessor_table() {
+        assert!(super::inherits_selection_cache_contract(
+            EXACT_RANGE_EDGE_PACKAGE
+        ));
+        assert!(!super::inherits_selection_cache_contract(
+            SOURCE_RANGE_PACKAGE
+        ));
+        assert!(!super::inherits_selection_cache_contract(&"f".repeat(64)));
+    }
+
+    #[test]
+    fn live_package_inherits_the_selection_contract() {
+        // The live package must reach the edge release through the predecessor
+        // table; otherwise a future adapter edit silently disarms the rule.
+        let (_temp, settings) = live_alignment_settings();
+        let package = crate::workflow::AlignmentIdentity::from_config(&settings)
+            .unwrap()
+            .package_sha256;
+        assert!(
+            super::inherits_selection_cache_contract(&package),
+            "live package {package} must inherit the range-selection cache contract"
+        );
+    }
+
     #[test]
     fn checked_chunk_cache_reuses_results_and_rejects_corruption() -> Result<()> {
         let AlignmentFixture {
@@ -2196,7 +2326,7 @@ for ordinal, entry in enumerate(entries):
         ] {
             let mut changed = resources.clone();
             *changed.pointer_mut(pointer).unwrap() = replacement;
-            crate::pipeline::write_json(&fixture.settings.resources, &changed)?;
+            crate::core::write_json(&fixture.settings.resources, &changed)?;
             let prepared = prepare()?;
             assert!(prepared.cached_output_sha256.is_none(), "{pointer}");
             assert_ne!(
@@ -2207,7 +2337,7 @@ for ordinal, entry in enumerate(entries):
         let mut moved = resources.clone();
         moved["mms"]["path"] = json!("/relocated/weights.pt");
         moved["mms"]["manifest"]["path"] = json!("/relocated/manifest.json");
-        crate::pipeline::write_json(&fixture.settings.resources, &moved)?;
+        crate::core::write_json(&fixture.settings.resources, &moved)?;
         assert!(prepare()?.cached_output_sha256.is_some());
         let mut bytes = fs::read(&fixture.wav)?;
         *bytes.last_mut().unwrap() = 1;
@@ -2258,7 +2388,7 @@ for ordinal, entry in enumerate(entries):
             let mut resources: Value =
                 serde_json::from_slice(&fs::read(&fixture.settings.resources)?)?;
             resources["test_events"] = json!(mode);
-            crate::pipeline::write_json(&fixture.settings.resources, &resources)?;
+            crate::core::write_json(&fixture.settings.resources, &resources)?;
             let directory = fixture.temp.path().join("protocol");
             let inputs = [fixture.input(&directory, 0), fixture.input(&directory, 1)];
             let mut completed = Vec::new();
@@ -2286,7 +2416,7 @@ for ordinal, entry in enumerate(entries):
         let fixture = alignment_fixture()?;
         let mut resources: Value = serde_json::from_slice(&fs::read(&fixture.settings.resources)?)?;
         resources["test_events"] = json!("cancel_unreported");
-        crate::pipeline::write_json(&fixture.settings.resources, &resources)?;
+        crate::core::write_json(&fixture.settings.resources, &resources)?;
         let directory = fixture.temp.path().join("unreported");
         let input = fixture.input(&directory, 0);
         use std::sync::{

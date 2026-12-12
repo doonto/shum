@@ -26,6 +26,12 @@ directory per local model checkout:
 
 ## Persistent worker mode (`--serve`)
 
+This is the persistent form of the stage protocol in
+[../README.md](../README.md), which defines the request, result, error,
+progress, cancellation and exit-code rules. This section gives the fields of
+this adapter. A caller may add extra request fields such as `index` or
+`output` for correlation; this adapter reads `input` only.
+
 Loading a NeMo/Whisper/Qwen3-ASR checkpoint is expensive (seconds, not
 milliseconds). A caller that transcribes many short chunks — e.g. a
 pipeline splitting long audio into ~28s clips — should **not** invoke
@@ -68,7 +74,9 @@ python main.py --engine {nemo,whisper,qwen}     --model /absolute/local/model/pa
   worker cleanly with exit code `0`.
 
 Single-clip mode (`--input`/`--output`, no `--serve`) is unchanged and
-still supported for one-off transcriptions.
+still supported for one-off transcriptions. It is the one-shot form of the
+same contract: one request from arguments, the result in `--output`, the
+`wrote <path>` confirmation on stdout and any error on stderr with exit 1.
 
 ## Optional CPU/disk offload (`--offload-dir`)
 

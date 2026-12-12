@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{audio::Interval, pipeline::Hypothesis, workflow};
+use crate::{audio::Interval, core::Hypothesis, workflow};
 
 const DIRECTORY: &str = ".quality";
 const SCHEMA_VERSION: u32 = 1;
@@ -280,7 +280,7 @@ fn fingerprint(path: &Path, sources: &mut BTreeMap<String, String>, name: &str) 
             "quality input exceeds 16 MiB: {}",
             path.display()
         );
-        sources.insert(name.into(), crate::pipeline::hash_file(path)?);
+        sources.insert(name.into(), crate::core::hash_file(path)?);
     }
     Ok(())
 }
@@ -517,7 +517,7 @@ pub fn inspect_inputs(
                 previous.sources.get("source_channels_cache_metadata") != original_signature
             }))
     {
-        let actual = crate::pipeline::hash_file(&state.input)?;
+        let actual = crate::core::hash_file(&state.input)?;
         ensure!(
             actual == state.input_sha256,
             "original recording content changed; quality measurements would not match project hypotheses"
@@ -594,7 +594,7 @@ pub fn inspect_inputs(
             .get("diarization")
             .is_some_and(|stage| stage.status == workflow::State::Ready)
     {
-        Section::from_result(read_json::<crate::pipeline::Diarization>(
+        Section::from_result(read_json::<crate::core::Diarization>(
             &project.join("diarization.json"),
         ))
     } else {

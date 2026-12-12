@@ -1,7 +1,7 @@
 //! Conservative attribution of independently aligned source units to regular activity turns.
 //! ASR hypotheses remain owned by the caller. This module neither aligns text nor reviews it.
 
-use crate::pipeline::{Diarization, Hypothesis};
+use crate::core::{Diarization, Hypothesis};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2776,7 +2776,7 @@ pub fn assemble_with_actor_constraints<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::Turn;
+    use crate::core::Turn;
 
     mod actual_pilot {
         use super::*;

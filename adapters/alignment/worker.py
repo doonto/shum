@@ -445,7 +445,52 @@ def atomic_write(path, result):
             partial.unlink(missing_ok=True)
 
 
-def process_batch(batch, factory=LocalBackend, protected_paths=(), progress=None):
+class Session:
+    """Model and captured-artifact caches that outlive one request.
+
+    ``process_batch`` creates one session per call, so batch and single modes
+    load the backend once per process. ``serve`` passes one session to every
+    request, so a persistent worker loads the model once per process and still
+    resets progress throttling and metrics for each request.
+    """
+
+    def __init__(self, factory=LocalBackend):
+        self.factory = factory
+        self.backend = None
+        self.shared_limits = None
+        self.captured = {}
+        self.active_key = None
+        self.reported = {}
+        self.report_count = 0
+        self.progress = None
+
+    def begin(self, key, progress):
+        self.active_key = key
+        self.progress = progress
+        self.reported = {}
+        self.report_count = 0
+
+    def report(self, operation):
+        now = time.monotonic()
+        if (operation not in self.reported
+                or (self.report_count < 64 and now-self.reported[operation] >= 1)):
+            self.reported[operation] = now
+            self.report_count += 1
+            self.progress({"event": "progress", "key": self.active_key,
+                           "operation": operation})
+
+    def shared_factory(self, resource, limits):
+        if self.backend is None:
+            self.backend = (self.factory(resource, limits, progress=self.report)
+                            if self.progress is not None else self.factory(resource, limits))
+            self.shared_limits = dict(limits)
+        elif self.shared_limits != limits:
+            raise AlignmentError("batch resource limits changed")
+        return self.backend
+
+
+def process_batch(batch, factory=LocalBackend, protected_paths=(), progress=None,
+                  session=None):
     def invalid(message, key=None):
         error = AlignmentError(message)
         if key is not None:
@@ -515,29 +560,8 @@ def process_batch(batch, factory=LocalBackend, protected_paths=(), progress=None
     if inputs & outputs:
         key = next(e["key"] for e in batch["requests"] if Path(e["output"]).resolve() in inputs)
         raise invalid("batch outputs must not overwrite audio/model/batch inputs", key)
-    backend = None
-    shared_limits = None
+    session = Session(factory) if session is None else session
     active_key = None
-    reported = {}
-    report_count = 0
-
-    def report(operation):
-        nonlocal report_count
-        now = time.monotonic()
-        if operation not in reported or (report_count < 64 and now-reported[operation] >= 1):
-            reported[operation] = now
-            report_count += 1
-            progress({"event": "progress", "key": active_key, "operation": operation})
-
-    def shared_factory(resource, limits):
-        nonlocal backend, shared_limits
-        if backend is None:
-            backend = (factory(resource, limits, progress=report) if progress is not None
-                       else factory(resource, limits))
-            shared_limits = dict(limits)
-        elif shared_limits != limits:
-            raise AlignmentError("batch resource limits changed")
-        return backend
 
     from .core import Telemetry
 
@@ -549,15 +573,14 @@ def process_batch(batch, factory=LocalBackend, protected_paths=(), progress=None
                 exc.batch_key = active_key
                 raise
 
-    telemetry = Telemetry(metrics, report if progress is not None else None)
-    captured = {}
+    telemetry = Telemetry(metrics, session.report if progress is not None else None)
     for entry in batch["requests"]:
         active_key = entry["key"]
-        reported = {}
-        report_count = 0
+        session.begin(active_key, progress)
         try:
             with telemetry if progress is not None else contextlib.nullcontext():
-                result = run(entry["request"], resources, shared_factory, captured)
+                result = run(entry["request"], resources, session.shared_factory,
+                             session.captured)
             if progress is not None:
                 telemetry.audio_completed(result["audio"]["local_window"][1])
                 telemetry.flush()
@@ -570,15 +593,68 @@ def process_batch(batch, factory=LocalBackend, protected_paths=(), progress=None
             raise
 
 
+def serve(resources, resources_path=None, *, factory=None, progress=None,
+          in_stream=None, out_stream=None):
+    """Persistent worker: one request entry per stdin line, one response line out.
+
+    Each line is one batch entry (``key``, ``request``, ``output``). Resources
+    and limits are fixed for the process, so the backend is created by the
+    first line that needs it and reused by every later line. One request fails
+    without stopping the worker: its error object is written to stdout and the
+    next line is served. Stdin EOF ends the worker with exit code 0.
+    """
+    session = Session(LocalBackend if factory is None else factory)
+    in_stream = sys.stdin if in_stream is None else in_stream
+    out_stream = sys.stdout if out_stream is None else out_stream
+    while True:
+        line = in_stream.readline()
+        if not line:
+            return 0
+        line = line.strip()
+        if not line:
+            continue
+        key = None
+        try:
+            entry = json.loads(line)
+            key = entry.get("key") if isinstance(entry, dict) else None
+            events = process_batch({"schema_version": 2, "resources": resources,
+                                    "requests": [entry]},
+                                   factory=factory,
+                                   protected_paths=(resources_path,) if resources_path else (),
+                                   progress=progress, session=session)
+            with contextlib.redirect_stdout(sys.stderr):
+                response = next(events, None)
+            if response is None:
+                raise AlignmentError("request produced no result")
+        except KeyboardInterrupt as exc:
+            failed = getattr(exc, "batch_key", key)
+            out_stream.write(json.dumps({"error": "alignment_cancelled",
+                                         **({"key": failed} if failed is not None else {})},
+                                        ensure_ascii=False, allow_nan=False) + "\n")
+            out_stream.flush()
+            return 130
+        except (ValueError, OSError, ImportError, RuntimeError, KeyError, TypeError,
+                wave.Error) as exc:
+            failed = getattr(exc, "batch_key", key)
+            response = {"error": str(exc), "type": type(exc).__name__,
+                        **({"key": failed} if failed is not None else {})}
+            print(json.dumps(response, ensure_ascii=False), file=sys.stderr)
+        out_stream.write(json.dumps(response, ensure_ascii=False, allow_nan=False) + "\n")
+        out_stream.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Offline actor-agnostic canonical acoustic support")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--request")
     mode.add_argument("--batch-request")
-    parser.add_argument("--resources", help="resource declarations for standalone --request only")
+    mode.add_argument("--serve", action="store_true",
+                      help="read newline-delimited {key, request, output} entries from stdin "
+                           "and write one result or error line per entry")
+    parser.add_argument("--resources", help="resource declarations for --request and --serve")
     parser.add_argument("--output")
     parser.add_argument("--progress-events", action="store_true",
-                        help="emit flushed operational JSON events in batch mode only")
+                        help="emit flushed operational JSON events in batch and serve modes")
     parser.add_argument("--profile-output", help="new absolute metadata-only profile sidecar")
     parser.add_argument("--profile-max-windows", type=int, default=3)
     args = parser.parse_args()
@@ -590,8 +666,14 @@ def main():
         parser.error("--resources is required with --request")
     if args.batch_request and args.resources:
         parser.error("--resources is forbidden with --batch-request; resources are captured in the batch")
-    if args.progress_events and not args.batch_request:
-        parser.error("--progress-events requires --batch-request")
+    if args.serve and args.output:
+        parser.error("--output is forbidden with --serve; every request names its own output")
+    if args.serve and not args.resources:
+        parser.error("--resources is required with --serve")
+    if args.progress_events and not (args.batch_request or args.serve):
+        parser.error("--progress-events requires --batch-request or --serve")
+    if args.profile_output and args.serve:
+        parser.error("--profile-output requires --request or --batch-request")
     if args.profile_output:
         destination = Path(args.profile_output)
         if not destination.is_absolute() or destination.is_symlink() or destination.exists() or not destination.parent.is_dir():
@@ -621,6 +703,12 @@ def execute(args):
         print(json.dumps(event, ensure_ascii=False, allow_nan=False),
               file=machine_stdout, flush=True)
     try:
+        if args.serve:
+            with contextlib.redirect_stdout(sys.stderr):
+                resources = load_json(args.resources)
+            return serve(resources, args.resources,
+                         progress=progress if args.progress_events else None,
+                         out_stream=machine_stdout)
         if args.batch_request:
             with contextlib.redirect_stdout(sys.stderr):
                 batch = load_json(args.batch_request)

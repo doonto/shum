@@ -19,6 +19,15 @@ use crate::{
     workflow::{self, Outcome},
 };
 
+pub use crate::core::{Diarization, Hypothesis, Turn};
+// Imported from `super` by `pipeline::tests` only.
+#[allow(unused_imports)]
+pub use crate::core::WordSpan;
+pub(crate) use crate::core::{
+    export_partial_path, hash_file, read_json, validate_diarization, validate_hypothesis,
+    write_json, write_json_with_temporary,
+};
+
 static WORKER_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq)]
@@ -893,29 +902,6 @@ fn resume_resource_wait(
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WordSpan {
-    pub start: f64,
-    pub end: f64,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Hypothesis {
-    pub text: String,
-    pub language: Option<String>,
-    #[serde(default)]
-    pub segments: Vec<WordSpan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub out_of_bounds_segments: Vec<WordSpan>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub processing_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_revision: Option<String>,
-}
-
 const REVIEW_INSTRUCTION: &str = "Do not use tools or read files. Review the selected ASR hypotheses for each audio interval; any positive number of hypotheses may be available. With one hypothesis there is no cross-model corroboration. With several hypotheses, agreement does not prove accuracy or model independence. Use only their text and advisory review flags, never invent words. Preserve all meaning-bearing details. Never silently delete a conflicting date, time, name, or number to produce cleaner text. Never invent a choice or alternatives between conflicting hypotheses. If a meaning-bearing detail cannot be resolved, set gap=true and retain the recoverable hypothesis; preserve the other recoverable details rather than dropping the whole sentence. gap is a legacy uncertainty flag, not proof of missing text or speaker uncertainty, and does not require a marker in text. A missing diarization turn does not prove there was no speech: do not discard a unique hypothesis on that basis. For German including Swiss dialect, return standard German without changing meaning. Keep Russian in Russian. If speech cannot be recovered, set gap=true. Return strictly JSON: {\"segments\":[{\"index\":integer,\"text\":string,\"language\":\"de|ru|mixed|unknown\",\"gap\":boolean}]}. One entry per index. Never claim to have heard the audio.";
 
 struct ReviewHypothesis<'a> {
@@ -997,20 +983,6 @@ fn legacy_review_prompt(
             "hypotheses": hypotheses[index], "review_flags": flags[index],
         })).collect::<Vec<_>>(),
     })
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Turn {
-    pub start: f64,
-    pub end: f64,
-    pub speaker: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Diarization {
-    pub turns: Vec<Turn>,
-    #[serde(default)]
-    pub exclusive_turns: Vec<Turn>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2081,7 +2053,10 @@ fn historical_backend_config(
     }
     // An unchanged backend is an ordinary resume, not a predecessor migration.
     if old.args == current.args
-        && saved.asr_script_sha256.get("primeline") == Some(&hash_file(Path::new(&current.script))?)
+        && saved.asr_script_sha256.get("primeline")
+            == Some(&crate::installation::artifact_sha256(Path::new(
+                &current.script,
+            ))?)
     {
         return Ok((selected, false));
     }
@@ -2112,8 +2087,7 @@ fn historical_backend_config(
     let export_path = tdt_model_manifest(&selected, "primeline")?;
     let export: serde_json::Value = read_json(&export_path)?;
     let known_global = export["version"] == 1
-        && export["artifact_sha256"]["encoder-model.onnx"]
-            == "f6c7c0f6874c09733cf422617d62378663e57f397e797a5e775ec1659118147a";
+        && export["artifact_sha256"]["encoder-model.onnx"] == PRIMELINE_V1_ENCODER_SHA256;
     let known_local = export["version"] == 2
         && hash_file(&export_path)?
             == "b1d67c531e956f05d9d4035a08edcd686c126b5cbf917d86f6cc5fb06e0330fc";
@@ -2124,8 +2098,7 @@ fn historical_backend_config(
         (known_global || known_local || known_layered)
             && export["source"]["repo"] == "primeline/parakeet-primeline"
             && export["source"]["revision"] == "3f1a9bcb611dfeda53fe74fe5f1a3d5701e8023e"
-            && export["source"]["checkpoint_sha256"]
-                == "1b7f6e4f5dcffabd44464a4f8afbb0688f71ea972c960e19efce36e73494c80f",
+            && export["source"]["checkpoint_sha256"] == PRIMELINE_V1_CHECKPOINT_SHA256,
         "historical checkpoint backend is not a known pinned predecessor export"
     );
     Ok((selected, true))
@@ -2278,7 +2251,7 @@ pub(crate) fn transcribe_selected_with_language(
         asr: config.asr.clone(),
         asr_script_sha256,
         diarization: config.diarization.clone(),
-        diarization_script_sha256: stage_file_hash(
+        diarization_script_sha256: artifact_file_hash(
             &config.diarization.script,
             legacy.as_ref().map(|m| m.diarization.script.as_path()),
             legacy
@@ -8032,20 +8005,6 @@ fn review_response_content(response: &str) -> Result<&str> {
     Ok(content)
 }
 
-pub(crate) fn hash_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buf = [0_u8; 65536];
-    loop {
-        let len = file.read(&mut buf)?;
-        if len == 0 {
-            break;
-        }
-        hash.update(&buf[..len]);
-    }
-    Ok(hex::encode(hash.finalize()))
-}
-
 fn stage_file_hash(
     path: &Path,
     previous_path: Option<&Path>,
@@ -8072,12 +8031,48 @@ fn stage_file_hash(
     }
 }
 
+fn artifact_file_hash(
+    path: &Path,
+    previous_path: Option<&Path>,
+    previous_hash: Option<&str>,
+) -> Result<String> {
+    match crate::installation::artifact_sha256(path) {
+        Ok(hash) => Ok(hash),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                )
+            }) =>
+        {
+            if previous_path == Some(path)
+                && let Some(hash) = previous_hash
+            {
+                return Ok(hash.to_owned());
+            }
+            Ok(format!("unavailable:{}", path.display()))
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot fingerprint {}", path.display())),
+    }
+}
+
+// Recorded ASR checkpoint identities. They are migration data for saved
+// checkpoints, not the current worker identity.
+const ASR_CHECKPOINT_PREDECESSOR: &str =
+    "b79921833792dc8114d9fb7285851125892e01c42211582b453c0976bbbd9eb5";
+const ASR_CHECKPOINT_METADATA_ONLY: &str =
+    "5711211aa86c64e817b30c3d40a51da060b03a69dd696e59baf0744c498b6a1d";
+// Pinned primeline export identities for the historical v1 manifest shape.
+const PRIMELINE_V1_ENCODER_SHA256: &str =
+    "f6c7c0f6874c09733cf422617d62378663e57f397e797a5e775ec1659118147a";
+const PRIMELINE_V1_CHECKPOINT_SHA256: &str =
+    "1b7f6e4f5dcffabd44464a4f8afbb0688f71ea972c960e19efce36e73494c80f";
+
 fn compatible_asr_checkpoint_hash(current: String, previous: Option<&str>) -> String {
-    const PREDECESSOR: &str = "b79921833792dc8114d9fb7285851125892e01c42211582b453c0976bbbd9eb5";
-    const METADATA_ONLY: &str = "5711211aa86c64e817b30c3d40a51da060b03a69dd696e59baf0744c498b6a1d";
     // This exact directed pair passed predecessor/current canonical-output differential tests.
-    if current == METADATA_ONLY && previous == Some(PREDECESSOR) {
-        PREDECESSOR.to_owned()
+    if current == ASR_CHECKPOINT_METADATA_ONLY && previous == Some(ASR_CHECKPOINT_PREDECESSOR) {
+        ASR_CHECKPOINT_PREDECESSOR.to_owned()
     } else {
         current
     }
@@ -8089,7 +8084,7 @@ fn asr_checkpoint_script_hash(
     previous_hash: Option<&str>,
 ) -> Result<String> {
     Ok(compatible_asr_checkpoint_hash(
-        stage_file_hash(path, previous_path, previous_hash)?,
+        artifact_file_hash(path, previous_path, previous_hash)?,
         previous_hash,
     ))
 }
@@ -8134,68 +8129,6 @@ fn clip_whisper_timestamps(value: &mut Hypothesis, duration: f64) -> usize {
     }
     value.segments = in_bounds;
     value.out_of_bounds_segments.len()
-}
-
-pub(crate) fn validate_hypothesis(value: &Hypothesis, duration: f64) -> Result<()> {
-    for segment in &value.segments {
-        ensure!(
-            segment.start.is_finite()
-                && segment.end.is_finite()
-                && segment.start >= 0.0
-                && segment.end >= segment.start
-                && segment.end <= duration + 0.5,
-            "ASR returned invalid clip-relative timestamp"
-        );
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_diarization(value: &Diarization, duration: f64) -> Result<()> {
-    ensure!(
-        duration.is_finite() && duration >= 0.0,
-        "invalid diarization audio duration"
-    );
-    for turn in value.turns.iter().chain(&value.exclusive_turns) {
-        ensure!(
-            turn.start.is_finite()
-                && turn.end.is_finite()
-                && turn.start >= 0.0
-                && turn.end > turn.start
-                && turn.end <= duration
-                && !turn.speaker.trim().is_empty(),
-            "diarization returned invalid speaker turn"
-        );
-    }
-    let mut exclusive = value.exclusive_turns.iter().collect::<Vec<_>>();
-    exclusive.sort_by(|a, b| a.start.total_cmp(&b.start));
-    ensure!(
-        exclusive
-            .windows(2)
-            .all(|pair| pair[0].end <= pair[1].start),
-        "diarization exclusive turns overlap"
-    );
-    for turn in exclusive {
-        let mut cursor = turn.start;
-        let mut supporting = value
-            .turns
-            .iter()
-            .filter(|actual| {
-                actual.speaker == turn.speaker && actual.start < turn.end && actual.end > turn.start
-            })
-            .collect::<Vec<_>>();
-        supporting.sort_by(|a, b| a.start.total_cmp(&b.start));
-        for actual in supporting {
-            if actual.start > cursor {
-                break;
-            }
-            cursor = cursor.max(actual.end);
-        }
-        ensure!(
-            cursor >= turn.end,
-            "diarization exclusive label is unsupported by actual turns"
-        );
-    }
-    Ok(())
 }
 
 fn speaker_display(segment: &FinalSegment) -> String {
@@ -8247,37 +8180,47 @@ fn write_diarization_report(output: &Path, diarization: &Diarization) -> Result<
     Ok(())
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
-    serde_json::from_reader(
-        File::open(path).with_context(|| format!("missing {}", path.display()))?,
-    )
-    .with_context(|| format!("invalid JSON in {}", path.display()))
-}
-
-pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let temp = path.with_extension("partial");
-    write_json_with_temporary(path, &temp, value)
-}
-
-fn export_partial_path(path: &Path) -> Result<PathBuf> {
-    let mut name = path
-        .file_name()
-        .context("export has no filename")?
-        .to_os_string();
-    name.push(".partial");
-    Ok(path.with_file_name(name))
-}
-
-fn write_json_with_temporary<T: Serialize>(path: &Path, temp: &Path, value: &T) -> Result<()> {
-    let mut file = File::create(temp)?;
-    serde_json::to_writer_pretty(&mut file, value)?;
-    file.sync_all()?;
-    fs::rename(temp, path)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn domain_types_are_the_core_types() {
+        fn hypothesis(value: super::Hypothesis) -> crate::core::Hypothesis {
+            value
+        }
+        fn diarization(value: super::Diarization) -> crate::core::Diarization {
+            value
+        }
+        fn turn(value: super::Turn) -> crate::core::Turn {
+            value
+        }
+        fn word_span(value: super::WordSpan) -> crate::core::WordSpan {
+            value
+        }
+        let word = word_span(super::WordSpan {
+            start: 0.0,
+            end: 1.0,
+            text: "x".into(),
+        });
+        let turn = turn(super::Turn {
+            start: 0.0,
+            end: 1.0,
+            speaker: "A".into(),
+        });
+        let _ = diarization(super::Diarization {
+            turns: vec![turn],
+            exclusive_turns: Vec::new(),
+        });
+        let _ = hypothesis(super::Hypothesis {
+            text: word.text.clone(),
+            language: None,
+            segments: vec![word],
+            raw_text: None,
+            out_of_bounds_segments: Vec::new(),
+            processing_mode: None,
+            model_revision: None,
+        });
+    }
+
     fn legacy_turn_review_prompt(
         mapping: &[super::ScopedReviewMapping],
         texts: &[String],
@@ -11725,7 +11668,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps(reply))
     use crate::models::ModelSpec;
     use crate::process::TaskContext;
     use crate::workflow::{self, Outcome, Stage, State};
-    use sha2::Digest;
+    use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::path::PathBuf;
@@ -12256,8 +12199,8 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps(reply))
 
     #[test]
     fn metadata_only_worker_compatibility_is_an_exact_directed_hash_pair() {
-        let predecessor = "b79921833792dc8114d9fb7285851125892e01c42211582b453c0976bbbd9eb5";
-        let current = "5711211aa86c64e817b30c3d40a51da060b03a69dd696e59baf0744c498b6a1d";
+        let predecessor = super::ASR_CHECKPOINT_PREDECESSOR;
+        let current = super::ASR_CHECKPOINT_METADATA_ONLY;
         assert_eq!(
             super::compatible_asr_checkpoint_hash(current.into(), Some(predecessor)),
             predecessor
@@ -12277,6 +12220,22 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps(reply))
         assert_eq!(
             super::compatible_asr_checkpoint_hash(predecessor.into(), Some(current)),
             predecessor
+        );
+    }
+
+    #[test]
+    fn metadata_only_pair_never_matches_the_current_worker() {
+        let embedded =
+            crate::installation::bundled_file("adapters/asr/primeline_onnx_worker.py").unwrap();
+        let current = hex::encode(Sha256::digest(embedded.as_bytes()));
+        assert_ne!(current, super::ASR_CHECKPOINT_PREDECESSOR);
+        assert_ne!(current, super::ASR_CHECKPOINT_METADATA_ONLY);
+        assert_eq!(
+            super::compatible_asr_checkpoint_hash(
+                current.clone(),
+                Some(super::ASR_CHECKPOINT_PREDECESSOR)
+            ),
+            current
         );
     }
 
@@ -12371,12 +12330,12 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps(reply))
 
     fn historical_v1_manifest() -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({"version": 1,
-            "artifact_sha256": {"encoder-model.onnx":
-                "f6c7c0f6874c09733cf422617d62378663e57f397e797a5e775ec1659118147a"},
+            "artifact_sha256": {"encoder-model.onnx": super::PRIMELINE_V1_ENCODER_SHA256},
             "source": {"repo": "primeline/parakeet-primeline",
                 "revision": "3f1a9bcb611dfeda53fe74fe5f1a3d5701e8023e",
-                "checkpoint_sha256": "1b7f6e4f5dcffabd44464a4f8afbb0688f71ea972c960e19efce36e73494c80f"}
-        })).unwrap()
+                "checkpoint_sha256": super::PRIMELINE_V1_CHECKPOINT_SHA256}
+        }))
+        .unwrap()
     }
 
     fn assert_historical_checkpoint_preservation(manifest: &[u8]) {

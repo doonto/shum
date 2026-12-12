@@ -29,7 +29,7 @@ PYTHONPATH=adapters python -m alignment.worker \
 PYTHONPATH=adapters pytest -q adapters/alignment/tests
 ```
 
-## Optional persistent batch CLI
+## CLI modes
 
 ### Opt-in bounded profiling
 
@@ -90,6 +90,55 @@ companion, manifest or model asset. Structural preflight precedes model loading.
 Each inline window follows the same schema-1 evidence checks in order; source
 text is never truncated. Editing an external resource JSON after capture cannot
 change an in-flight batch.
+
+### Persistent mode (`--serve`)
+
+```sh
+PYTHONPATH=adapters python -m alignment.worker \
+  --resources /absolute/resources.json \
+  --serve
+```
+
+This is the persistent form of the stage protocol in
+[../README.md](../README.md). `--serve`, `--request` and `--batch-request` are
+mutually exclusive. Resources come from `--resources` once; `--output` is
+forbidden because every request names its own output.
+
+The worker reads one request per stdin line. Each line is one batch entry with
+exactly three fields:
+
+```json
+{"key": "opaque-window-key", "request": {...}, "output": "/absolute/window.alignment.json"}
+```
+
+It writes one flushed line per request to stdout, the same completion object as
+batch mode:
+
+```json
+{"key":"opaque-window-key","output_sha256":"<SHA256 of committed output-file bytes>"}
+```
+
+* The backend is created by the first request that reaches model loading and is
+  reused by every later request. One process therefore loads the models once.
+  The captured-artifact cache lives for the whole process, not for one request:
+  after a captured file changes, every later request that touches it fails with
+  `captured source artifact changed` until the worker restarts. Stale output is
+  never returned, but the error is session-wide, not request-local.
+* A bad line is answered with `{"error": ..., "type": ..., "key": ...}` on
+  stdout and the worker keeps serving the next line. A malformed JSON line, an
+  entry that fails validation, a model failure on one window, and an output
+  write failure are all request errors.
+* Blank lines are padding. End of stdin exits 0. SIGTERM or SIGINT exits 130
+  and keeps committed outputs.
+* Keys are scoped to one request, so the same key can appear on later lines.
+  An existing output file is replaced atomically and its hash is reported in
+  the result line.
+* `--progress-events` works as in batch mode: progress and metrics lines come
+  before the result line of the request they describe. `--profile-output` is
+  refused with `--serve` because a persistent worker has no window limit.
+
+Structurally invalid input is rejected before model loading, as in batch mode,
+and the worker stays alive to answer the next request.
 
 ### Whole-source selections
 

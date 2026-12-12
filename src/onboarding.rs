@@ -9,10 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
+use crate::installation;
 use crate::models::{self, ModelSpec};
-
-#[path = "installation.rs"]
-mod installation;
 
 const SETTINGS_VERSION: u32 = 2;
 const METADATA: &str = "shum.installation.toml";

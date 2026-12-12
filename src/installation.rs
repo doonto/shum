@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::config::Config;
@@ -119,6 +119,9 @@ pub fn bundled_file(path: &str) -> Option<&'static str> {
         .map(|(_, contents)| *contents)
 }
 
+/// The alignment package modules whose bytes define the package identity.
+pub const ALIGNMENT_MODULES: [&str; 4] = ["__init__.py", "worker.py", "core.py", "backends.py"];
+
 pub const TEMPLATE: &str = include_str!("../shum.example.toml");
 
 pub fn runtime_has_original_contents(destination: &Path) -> Result<bool> {
@@ -154,17 +157,102 @@ pub fn runtime_has_original_contents(destination: &Path) -> Result<bool> {
     Ok(destination.file_name().and_then(|name| name.to_str()) == Some(expected.as_str()))
 }
 
-pub fn runtime_dir(root: &Path) -> Result<PathBuf> {
+/// Name of the bundle this build publishes, for example `0.1.0-<12 hex>`.
+fn build_bundle() -> Result<String> {
     let mut digest = Sha256::new();
     for (name, contents) in FILES {
         digest.update(name.as_bytes());
         digest.update(contents.as_bytes());
     }
-    Ok(root.join("runtime").join(format!(
+    Ok(format!(
         "{}-{}",
         env!("CARGO_PKG_VERSION"),
         &hex::encode(digest.finalize())[..12]
-    )))
+    ))
+}
+
+pub fn runtime_dir(root: &Path) -> Result<PathBuf> {
+    Ok(root.join("runtime").join(build_bundle()?))
+}
+
+/// Split a path inside a published bundle into the bundle name and the file
+/// name relative to it. `None` when the path is not `runtime/<bundle>/...`.
+fn runtime_member(path: &Path) -> Option<(&str, String)> {
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        if component.as_os_str().to_str() != Some("runtime") {
+            continue;
+        }
+        let bundle = components.next()?.as_os_str().to_str()?;
+        let relative = components
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        return (!relative.is_empty()).then_some((bundle, relative));
+    }
+    None
+}
+
+/// Bytes that define an adapter artifact for cache identity.
+///
+/// A regular file inside this build's published bundle is served from the bytes
+/// compiled into the binary; every other regular file is read from disk.
+pub fn artifact_bytes(path: &Path) -> Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        !metadata.file_type().is_symlink() && metadata.file_type().is_file(),
+        "adapter artifact {} is not a regular file",
+        path.display()
+    );
+    let on_disk = fs::read(path)?;
+    let Some((bundle, relative)) = runtime_member(path) else {
+        return Ok(on_disk);
+    };
+    if bundle != build_bundle()? {
+        // An older or foreign bundle is a frozen record: its bytes are what saved
+        // checkpoints captured, so they must not be compared with this build.
+        return Ok(on_disk);
+    }
+    let compiled = bundled_file(&relative)
+        .with_context(|| format!("runtime file is not compiled into this build: {relative}"))?
+        .as_bytes();
+    if compiled != on_disk.as_slice() {
+        let root = path
+            .ancestors()
+            .find(|ancestor| ancestor.file_name().and_then(|name| name.to_str()) == Some("runtime"))
+            .and_then(Path::parent)
+            .unwrap_or(path);
+        bail!(
+            "runtime file {} differs from the bytes compiled into this build: installed sha256 {}, \
+             compiled sha256 {}; repair the installation with \
+             installation::repair_runtime({}, true)",
+            path.display(),
+            hex::encode(Sha256::digest(&on_disk)),
+            hex::encode(Sha256::digest(compiled)),
+            root.display()
+        );
+    }
+    Ok(compiled.to_vec())
+}
+
+/// SHA-256 of [`artifact_bytes`].
+pub fn artifact_sha256(path: &Path) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(artifact_bytes(path)?)))
+}
+
+/// Digest of the alignment package as compiled into this build.
+///
+/// Test-only helper: tests derive the expected identity from `FILES` instead of
+/// pinning a value that only a rebuild can change.
+#[cfg(test)]
+pub(crate) fn embedded_alignment_digest() -> Result<String> {
+    let mut code = std::collections::BTreeMap::new();
+    for name in ALIGNMENT_MODULES {
+        let bytes = bundled_file(&format!("adapters/alignment/{name}"))
+            .with_context(|| format!("alignment module {name} is not compiled in"))?;
+        code.insert(name, hex::encode(Sha256::digest(bytes.as_bytes())));
+    }
+    crate::workflow::alignment_package_digest(&code)
 }
 
 pub fn runtime_is_complete(destination: &Path) -> Result<bool> {
@@ -409,6 +497,19 @@ fn run_uv<const N: usize>(args: [&str; N], context: Option<(&Path, &Path)>) -> R
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    /// The alignment package digest over a filtered file list: only the modules
+    /// named by `ALIGNMENT_MODULES` enter it.
+    fn files_digest(files: &[(&str, &[u8])]) -> String {
+        let mut modules = BTreeMap::new();
+        for (name, contents) in files {
+            if ALIGNMENT_MODULES.contains(name) {
+                modules.insert(*name, hex::encode(Sha256::digest(contents)));
+            }
+        }
+        crate::workflow::alignment_package_digest(&modules).unwrap()
+    }
 
     pub(crate) fn old_runtime(root: &Path) -> PathBuf {
         let staging = root.join("runtime/old");
@@ -454,13 +555,110 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn published_runtime_identity_equals_embedded_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = publish_runtime(temp.path()).unwrap();
+        for (name, _) in FILES
+            .iter()
+            .filter(|(name, _)| name.starts_with("adapters/"))
+        {
+            let expected = hex::encode(Sha256::digest(bundled_file(name).unwrap().as_bytes()));
+            assert_eq!(
+                artifact_sha256(&runtime.join(name)).unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn edited_current_bundle_is_rejected_loudly() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = publish_runtime(temp.path()).unwrap();
+        let path = runtime.join("adapters/alignment/core.py");
+        let compiled = bundled_file("adapters/alignment/core.py").unwrap();
+        let mut edited = fs::read(&path).unwrap();
+        edited.push(b'\n');
+        fs::write(&path, &edited).unwrap();
+        let message = format!("{:#}", artifact_sha256(&path).unwrap_err());
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(
+            message.contains(&hex::encode(Sha256::digest(&edited))),
+            "{message}"
+        );
+        assert!(
+            message.contains(&hex::encode(Sha256::digest(compiled.as_bytes()))),
+            "{message}"
+        );
+        assert!(message.contains("repair_runtime"), "{message}");
+        assert!(
+            message.contains(&temp.path().display().to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn older_bundle_bytes_come_from_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = old_runtime(temp.path());
+        let bundle = build_bundle().unwrap();
+        assert_ne!(
+            runtime.file_name().and_then(|name| name.to_str()),
+            Some(bundle.as_str())
+        );
+        let asr = runtime.join("adapters/asr/main.py");
+        assert_eq!(
+            artifact_sha256(&asr).unwrap(),
+            hex::encode(Sha256::digest(
+                b"# original adapter from an older release\n"
+            ))
+        );
+        for name in ALIGNMENT_MODULES {
+            let path = runtime.join("adapters/alignment").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let contents = format!("# frozen {name}");
+            fs::write(&path, &contents).unwrap();
+            assert_eq!(
+                artifact_sha256(&path).unwrap(),
+                hex::encode(Sha256::digest(contents.as_bytes())),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_digest_is_content_only() {
+        let base: [(&str, &[u8]); 4] = [
+            ("__init__.py", b""),
+            ("worker.py", b"worker"),
+            ("core.py", b"core"),
+            ("backends.py", b"backends"),
+        ];
+        assert_eq!(files_digest(&base), files_digest(&base));
+        let mut changed = base;
+        changed[2] = ("core.py", b"corE");
+        assert_ne!(files_digest(&base), files_digest(&changed));
+        let mut unrelated = base.to_vec();
+        unrelated.push(("README.md", b"readme"));
+        assert_eq!(files_digest(&base), files_digest(&unrelated));
+    }
+
+    #[test]
     fn alignment_package_is_complete_and_reference_bound() {
-        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+        // One list names the identity-bearing modules; `FILES` must provide every
+        // module it names and no other `adapters/alignment/*.py` module.
+        for name in ALIGNMENT_MODULES {
             assert!(
                 bundled_file(&format!("adapters/alignment/{name}")).is_some(),
                 "missing alignment runtime module: {name}"
             );
         }
+        let packaged = FILES
+            .iter()
+            .filter_map(|(name, _)| name.strip_prefix("adapters/alignment/"))
+            .filter(|name| name.ends_with(".py"))
+            .collect::<Vec<_>>();
+        assert_eq!(packaged, ALIGNMENT_MODULES);
         assert!(bundled_file("adapters/alignment/requirements-cpu.txt").is_some());
         let temp = tempfile::tempdir().unwrap();
         let runtime = publish_runtime(temp.path()).unwrap();

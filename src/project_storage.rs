@@ -12,7 +12,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{execution, pipeline, workflow};
+use crate::{core, execution, workflow};
 
 const MARKER: &str = ".storage-archive/manifest.json";
 const DIAGNOSTICS: &str = "diagnostics.tar.gz";
@@ -152,8 +152,7 @@ pub(crate) fn restore_for_review(project: &Path) -> Result<()> {
     validate_retained(project, &marker)?;
     let mut state: workflow::ProjectStatus =
         serde_json::from_reader(File::open(workflow::state_path(project))?)?;
-    let input = if state.input.is_file() && pipeline::hash_file(&state.input)? == state.input_sha256
-    {
+    let input = if state.input.is_file() && core::hash_file(&state.input)? == state.input_sha256 {
         state.input.clone()
     } else {
         project.join(&marker.contents.audio.file.path)
@@ -162,7 +161,7 @@ pub(crate) fn restore_for_review(project: &Path) -> Result<()> {
         input
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("mp3"))
-            && pipeline::hash_file(&input)? == state.input_sha256,
+            && core::hash_file(&input)? == state.input_sha256,
         "archived review recovery requires byte-identical original MP3 input"
     );
     // Refuse all collisions before writing the first archived member.
@@ -319,7 +318,7 @@ pub(crate) fn restore_for_review(project: &Path) -> Result<()> {
     sync_directory(project)?;
     if state.input != input {
         state.input = input;
-        pipeline::write_json(&workflow::state_path(project), &state)?;
+        core::write_json(&workflow::state_path(project), &state)?;
     }
     Ok(())
 }
@@ -748,7 +747,7 @@ fn retain_audio(project: &Path, state: &workflow::ProjectStatus) -> Result<Retai
                 "original audio must be a regular file"
             );
             ensure!(
-                pipeline::hash_file(&state.input)? == state.input_sha256,
+                core::hash_file(&state.input)? == state.input_sha256,
                 "original audio differs from input_sha256"
             );
             let extension = state
@@ -773,7 +772,7 @@ fn retain_audio(project: &Path, state: &workflow::ProjectStatus) -> Result<Retai
             if destination.exists() {
                 no_symlinks(project, &relative)?;
                 ensure!(
-                    pipeline::hash_file(&destination)? == state.input_sha256,
+                    core::hash_file(&destination)? == state.input_sha256,
                     "retained audio filename collision"
                 );
             } else {
@@ -788,7 +787,7 @@ fn retain_audio(project: &Path, state: &workflow::ProjectStatus) -> Result<Retai
                         std::io::copy(&mut source, &mut target)?;
                         target.sync_all()?;
                         ensure!(
-                            pipeline::hash_file(&partial)? == state.input_sha256,
+                            core::hash_file(&partial)? == state.input_sha256,
                             "cross-filesystem audio copy failed verification"
                         );
                         fs::hard_link(&partial, &destination)
@@ -856,7 +855,7 @@ fn retain_audio(project: &Path, state: &workflow::ProjectStatus) -> Result<Retai
                 let root_copy = project.join(&filename);
                 if fs::symlink_metadata(&root_copy)
                     .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-                    && pipeline::hash_file(&root_copy)? == state.input_sha256
+                    && core::hash_file(&root_copy)? == state.input_sha256
                 {
                     owned_directory(project, AUDIO_DIRECTORY)?;
                     fs::hard_link(root_copy, project.join(&relative))?;
@@ -881,7 +880,7 @@ fn retain_audio(project: &Path, state: &workflow::ProjectStatus) -> Result<Retai
             // The project's normalized WAV format is checked before ffmpeg is
             // allowed to encode it; an unsupported sample format is never cast.
             let pcm = wav_identity(&wav)?;
-            let original_wav_sha256 = pipeline::hash_file(&wav)?;
+            let original_wav_sha256 = core::hash_file(&wav)?;
             owned_directory(project, AUDIO_DIRECTORY)?;
             let relative = PathBuf::from(AUDIO_DIRECTORY).join("audio.flac");
             let destination = project.join(&relative);
@@ -1247,6 +1246,7 @@ fn classify(relative: &Path, state: &workflow::ProjectStatus) -> Disposition {
         }
         ".execution" => match parts.get(1).copied() {
             Some("state.json") if parts.len() == 2 => Disposition::ArchiveKeep,
+            Some("events.jsonl") if parts.len() == 2 => Disposition::ArchiveKeep,
             Some("quality")
                 if parts.len() == 4
                     && parts[2].len() == 64
@@ -1392,7 +1392,7 @@ fn build_diagnostics(project: &Path, members: &mut Vec<StoredFile>) -> Result<St
         sha256: digest(&index),
     });
     verify_diagnostics(&partial, members)?;
-    let hash = pipeline::hash_file(&partial)?;
+    let hash = core::hash_file(&partial)?;
     let receipt = project.join(PACKAGES).join("diagnostics.sha256");
     let receipt_partial = project
         .join(PACKAGES)
@@ -1479,7 +1479,7 @@ fn check_package_collision(project: &Path) -> Result<()> {
     let receipt = fs::read_to_string(project.join(PACKAGES).join("diagnostics.sha256"))
         .context("diagnostics.tar.gz filename collision")?;
     ensure!(
-        pipeline::hash_file(&project.join(DIAGNOSTICS))? == receipt,
+        core::hash_file(&project.join(DIAGNOSTICS))? == receipt,
         "diagnostics.tar.gz filename collision"
     );
     Ok(())
@@ -1565,7 +1565,7 @@ fn stored_file(project: &Path, relative: &Path) -> Result<StoredFile> {
     Ok(StoredFile {
         path: relative.to_path_buf(),
         bytes: metadata.len(),
-        sha256: pipeline::hash_file(&project.join(relative))?,
+        sha256: core::hash_file(&project.join(relative))?,
     })
 }
 
@@ -1670,7 +1670,7 @@ mod tests {
         let mut state = workflow::ProjectStatus {
             schema_version: 2,
             input: input.clone(),
-            input_sha256: pipeline::hash_file(&input).unwrap(),
+            input_sha256: core::hash_file(&input).unwrap(),
             export_stem: Some(stem.into()),
             asr_roles: vec!["primeline".into()],
             alignment: None,
@@ -1834,7 +1834,7 @@ mod tests {
         );
         assert!(diarization.json.exists());
         let audio = project.join("retained-audio/original.mp3");
-        assert_eq!(pipeline::hash_file(&audio).unwrap(), state.input_sha256);
+        assert_eq!(core::hash_file(&audio).unwrap(), state.input_sha256);
         assert_eq!(
             fs::metadata(audio).unwrap().ino(),
             fs::metadata(state.input).unwrap().ino()
@@ -1901,7 +1901,9 @@ mod tests {
             );
         }
         assert!(members.contains_key(Path::new(".execution/state.json")));
+        assert!(members.contains_key(Path::new(".execution/events.jsonl")));
         assert!(project.join(".execution/state.json").exists());
+        assert!(project.join(".execution/events.jsonl").exists());
     }
 
     #[test]
@@ -2152,6 +2154,14 @@ mod tests {
         let path = project.join(".execution/state.json");
         let mut journal: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // Use the legacy inline-event form as the pre-commit checkpoint.
+        let events = fs::read_to_string(project.join(".execution/events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        journal["events"] = serde_json::Value::Array(events);
+        journal.as_object_mut().unwrap().remove("journal");
         journal["events"][0]["payload"] =
             serde_json::json!({"stages": journal["snapshot"]["stages"].clone()});
         let before = serde_json::to_vec(&journal).unwrap();

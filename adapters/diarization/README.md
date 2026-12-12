@@ -191,6 +191,13 @@ explicit latest or pinned-revision choice.
     --threads 4
 ```
 
+This CLI is the one-shot form of the stage protocol in
+[../README.md](../README.md): one request from arguments, the result in
+`--output`, a human `wrote <path>` line on stdout, one error object on stderr
+and exit 1 on failure. Read the output file, not stdout. This adapter has no
+`--serve` mode because the pipeline loads once per run and the Rust side starts
+it once per job.
+
 * `--model`: absolute path to the local model directory from the step above
   (must contain `config.yaml`).
 * `--input`: absolute path to a 16 kHz mono WAV file. Other formats are

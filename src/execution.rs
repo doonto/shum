@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -637,12 +637,39 @@ fn read_current_graph(root: &Path, snapshot: &mut Snapshot) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Store {
     snapshot: Snapshot,
+    /// Legacy inline journal. Read-only after migration; never written again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<Event>,
     requests: BTreeMap<String, ControlRequest>,
     queue: Vec<String>,
     next_attempt: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal: Option<Journal>,
     #[serde(skip)]
     dirty: bool,
+    #[serde(skip)]
+    appended: usize,
+}
+
+/// Counters for the append-only `.execution/events.jsonl` projection.
+/// `first_sequence == last_sequence + 1` means the project has no journal line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Journal {
+    first_sequence: u64,
+    last_sequence: u64,
+    lines: u64,
+    bytes: u64,
+}
+
+/// The serialised state document: the snapshot and its counters, never events.
+#[derive(Serialize)]
+struct StateFile<'a> {
+    snapshot: &'a Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal: Option<&'a Journal>,
+    requests: &'a BTreeMap<String, ControlRequest>,
+    queue: &'a [String],
+    next_attempt: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,6 +707,7 @@ struct StoreStamp {
     length: u64,
     modified: (i64, i64),
     changed: (i64, i64),
+    journal: Option<(u64, u64, u64)>,
 }
 
 fn store_stamp(root: &Path) -> Result<StoreStamp> {
@@ -694,12 +722,17 @@ fn store_stamp(root: &Path) -> Result<StoreStamp> {
         metadata.is_file() && !metadata.file_type().is_symlink(),
         "execution state must be a regular file"
     );
+    let journal = fs::symlink_metadata(journal_path(root))
+        .ok()
+        .filter(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .map(|metadata| (metadata.dev(), metadata.ino(), metadata.len()));
     Ok(StoreStamp {
         device: metadata.dev(),
         inode: metadata.ino(),
         length: metadata.len(),
         modified: (metadata.mtime(), metadata.mtime_nsec()),
         changed: (metadata.ctime(), metadata.ctime_nsec()),
+        journal,
     })
 }
 
@@ -709,6 +742,9 @@ fn directory(root: &Path) -> PathBuf {
 fn path(root: &Path) -> PathBuf {
     directory(root).join("state.json")
 }
+fn journal_path(root: &Path) -> PathBuf {
+    directory(root).join("events.jsonl")
+}
 
 #[cfg(test)]
 #[derive(Debug, Clone, Default)]
@@ -717,6 +753,9 @@ pub(crate) struct ExecutionIo {
     pub read_bytes: u64,
     pub writes: u64,
     pub write_bytes: u64,
+    pub journal_reads: u64,
+    pub journal_writes: u64,
+    pub journal_write_bytes: u64,
 }
 
 #[cfg(test)]
@@ -766,6 +805,24 @@ fn record_io(root: &Path, read_bytes: Option<u64>, write_bytes: Option<u64>) {
     }
 }
 
+/// Journal I/O is recorded apart from `state.json`, whose counters keep their
+/// meaning.
+#[cfg(test)]
+fn record_journal_io(root: &Path, reads: u64, writes: u64, write_bytes: u64) {
+    if let Some(measurement) = EXECUTION_IO
+        .lock()
+        .expect("execution I/O mutex poisoned")
+        .get_mut(root)
+    {
+        measurement.journal_reads += reads;
+        measurement.journal_writes += writes;
+        measurement.journal_write_bytes += write_bytes;
+    }
+}
+
+#[cfg(not(test))]
+fn record_journal_io(_root: &Path, _reads: u64, _writes: u64, _write_bytes: u64) {}
+
 fn private_directory(root: &Path) -> Result<PathBuf> {
     let dir = directory(root);
     if !dir.exists() {
@@ -780,7 +837,9 @@ fn private_directory(root: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn load(root: &Path) -> Result<Store> {
+/// Load the authoritative state document. The journal is not read, so a
+/// damaged projection cannot stop a project from loading its snapshot.
+fn load_state(root: &Path) -> Result<Store> {
     ensure!(
         !fs::symlink_metadata(directory(root))?
             .file_type()
@@ -794,24 +853,33 @@ fn load(root: &Path) -> Result<Store> {
     let bytes = fs::read(path(root))?;
     #[cfg(test)]
     record_io(root, Some(bytes.len() as u64), None);
-    let mut store: Store = serde_json::from_slice(&bytes).context("invalid execution state")?;
+    let store: Store = serde_json::from_slice(&bytes).context("invalid execution state")?;
     drop(bytes);
     ensure!(
         store.snapshot.schema_version == VERSION,
         "unsupported execution schema"
     );
-    ensure!(
-        store.snapshot.revision == store.events.last().map_or(0, |event| event.sequence),
-        "execution journal sequence mismatch"
-    );
-    ensure!(
-        store
-            .events
-            .iter()
-            .enumerate()
-            .all(|(index, event)| event.version == VERSION && event.sequence == index as u64 + 1),
-        "execution journal is not contiguous or has an unsupported version"
-    );
+    match &store.journal {
+        Some(journal) => ensure!(
+            journal.last_sequence == store.snapshot.revision,
+            "execution journal sequence mismatch"
+        ),
+        None => {
+            ensure!(
+                store.snapshot.revision == store.events.last().map_or(0, |event| event.sequence),
+                "execution journal sequence mismatch"
+            );
+            ensure!(
+                store
+                    .events
+                    .iter()
+                    .enumerate()
+                    .all(|(index, event)| event.version == VERSION
+                        && event.sequence == index as u64 + 1),
+                "execution journal is not contiguous or has an unsupported version"
+            );
+        }
+    }
     for (id, attempt) in &store.snapshot.attempts {
         let number = id
             .strip_prefix('a')
@@ -832,13 +900,254 @@ fn load(root: &Path) -> Result<Store> {
             );
         }
     }
-    for event in &mut store.events {
-        store.dirty |= compact_event(event);
+    Ok(store)
+}
+
+/// Load the state document and merge the journal projection into `events`.
+fn load(root: &Path) -> Result<Store> {
+    let mut store = load_state(root)?;
+    match store.journal.clone() {
+        None => {
+            for event in &mut store.events {
+                store.dirty |= compact_event(event);
+            }
+        }
+        Some(journal) => store.events = scan_journal(root, &journal)?.events,
     }
     Ok(store)
 }
 
+struct JournalScan {
+    events: Vec<Event>,
+    dropped_bytes: u64,
+    dropped_events: u64,
+    lost: Option<(u64, u64)>,
+}
+
+fn read_journal_file(root: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(journal_path(root)) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            Ok(Some(fs::read(journal_path(root))?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Return the longest parseable prefix of the journal. Never errors on a
+/// damaged projection and never invents an event.
+fn scan_journal(root: &Path, journal: &Journal) -> Result<JournalScan> {
+    let Some(bytes) = read_journal_file(root)? else {
+        return Ok(JournalScan {
+            events: Vec::new(),
+            dropped_bytes: 0,
+            dropped_events: journal.lines,
+            lost: (journal.lines > 0).then_some((journal.first_sequence, journal.last_sequence)),
+        });
+    };
+    record_journal_io(root, 1, 0, 0);
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let dropped_bytes = (bytes.len() - end) as u64;
+    let mut events: Vec<Event> = Vec::new();
+    let mut dropped_events = 0;
+    let mut failed = false;
+    // `end` always follows a newline, so the last line has no trailing
+    // separator of its own and must not be counted as an empty line.
+    let body = &bytes[..end.saturating_sub(1)];
+    let lines = (!body.is_empty()).then(|| body.split(|byte| *byte == b'\n'));
+    for line in lines.into_iter().flatten() {
+        if failed {
+            dropped_events += 1;
+            continue;
+        }
+        match serde_json::from_slice::<Event>(line) {
+            Ok(event)
+                if event.version == VERSION
+                    && event.sequence <= journal.last_sequence
+                    && events
+                        .last()
+                        .map_or(event.sequence == journal.first_sequence, |previous| {
+                            event.sequence > previous.sequence
+                        }) =>
+            {
+                events.push(event);
+            }
+            _ => {
+                failed = true;
+                dropped_events += 1;
+            }
+        }
+    }
+    let lost = match events.last().map(|event| event.sequence) {
+        Some(sequence) if sequence >= journal.last_sequence => None,
+        Some(sequence) => Some((sequence + 1, journal.last_sequence)),
+        None if journal.first_sequence > journal.last_sequence => None,
+        None => Some((journal.first_sequence, journal.last_sequence)),
+    };
+    Ok(JournalScan {
+        events,
+        dropped_bytes,
+        dropped_events,
+        lost,
+    })
+}
+
+fn write_journal(root: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = private_directory(root)?;
+    let partial = dir.join(format!(
+        "events.{}.{}.partial",
+        std::process::id(),
+        now_nanos()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&partial)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&partial, journal_path(root))?;
+        record_journal_io(root, 0, 1, bytes.len() as u64);
+        #[cfg(test)]
+        checkpoint_crash(root, "after_journal_repair");
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
+}
+
+/// Rebuild `events.jsonl` from the legacy inline events. Rebuilding, never
+/// appending, makes a crashed migration idempotent.
+fn migrate_journal(root: &Path, store: &mut Store) -> Result<()> {
+    ensure!(
+        store.journal.is_none(),
+        "execution journal is already migrated"
+    );
+    for event in &mut store.events {
+        compact_event(event);
+    }
+    let mut bytes = Vec::new();
+    for event in &store.events {
+        serde_json::to_writer(&mut bytes, event)?;
+        bytes.push(b'\n');
+    }
+    write_journal(root, &bytes)?;
+    store.journal = Some(Journal {
+        first_sequence: store
+            .events
+            .first()
+            .map_or(store.snapshot.revision + 1, |event| event.sequence),
+        last_sequence: store.snapshot.revision,
+        lines: store.events.len() as u64,
+        bytes: bytes.len() as u64,
+    });
+    store.appended = 0;
+    // The state document must be rewritten without its inline events.
+    store.dirty = true;
+    Ok(())
+}
+
+fn journal_tail_ok(root: &Path, journal: &Journal) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(journal_path(root)) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
+        _ => return Ok(journal.bytes == 0 && journal.lines == 0),
+    };
+    if metadata.len() != journal.bytes {
+        return Ok(false);
+    }
+    if metadata.len() == 0 {
+        return Ok(journal.lines == 0);
+    }
+    let mut file = File::open(journal_path(root))?;
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
+}
+
+/// Rewrite only the surviving prefix. Returns a summary when bytes or events
+/// were dropped or a sequence range was lost.
+fn repair_journal(root: &Path, journal: &mut Journal) -> Result<Option<String>> {
+    let scan = scan_journal(root, journal)?;
+    let mut bytes = Vec::new();
+    for event in &scan.events {
+        serde_json::to_writer(&mut bytes, event)?;
+        bytes.push(b'\n');
+    }
+    if read_journal_file(root)?.as_deref() != Some(bytes.as_slice()) {
+        write_journal(root, &bytes)?;
+    }
+    let last_sequence = journal.last_sequence;
+    *journal = Journal {
+        first_sequence: scan
+            .events
+            .first()
+            .map_or(last_sequence + 1, |event| event.sequence),
+        last_sequence,
+        lines: scan.events.len() as u64,
+        bytes: bytes.len() as u64,
+    };
+    if scan.dropped_bytes == 0 && scan.dropped_events == 0 && scan.lost.is_none() {
+        return Ok(None);
+    }
+    let mut summary = format!(
+        "journal_recovered: dropped {} partial bytes, {} events",
+        scan.dropped_bytes, scan.dropped_events
+    );
+    if let Some((first, last)) = scan.lost {
+        summary.push_str(&format!("; missing sequences {first}..={last}"));
+    }
+    Ok(Some(summary))
+}
+
+/// Append the events emitted by this transaction, durably, before the state
+/// commit. An event is acknowledged only once the state rename succeeds.
+fn append_journal(root: &Path, store: &mut Store) -> Result<()> {
+    if store.appended == 0 {
+        return Ok(());
+    }
+    let appended = store.appended;
+    let start = store.events.len() - appended;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(journal_path(root))?;
+    let mut written = 0u64;
+    for event in &mut store.events[start..] {
+        compact_event(event);
+        let mut line = serde_json::to_vec(event)?;
+        line.push(b'\n');
+        written += line.len() as u64;
+        file.write_all(&line)?;
+    }
+    file.sync_data()?;
+    record_journal_io(root, 0, 1, written);
+    #[cfg(test)]
+    checkpoint_crash(root, "after_journal_append");
+    let journal = store
+        .journal
+        .as_mut()
+        .context("execution journal is not migrated")?;
+    journal.last_sequence = store.snapshot.revision;
+    journal.lines += appended as u64;
+    journal.bytes += written;
+    store.appended = 0;
+    Ok(())
+}
+
 fn write(root: &Path, store: &Store) -> Result<()> {
+    let journal = store
+        .journal
+        .as_ref()
+        .context("execution journal is not migrated")?;
     let dir = private_directory(root)?;
     let partial = dir.join(format!(
         "state.{}.{}.partial",
@@ -852,7 +1161,16 @@ fn write(root: &Path, store: &Store) -> Result<()> {
             .mode(0o600)
             .open(&partial)?;
         let mut writer = BufWriter::new(&file);
-        serde_json::to_writer(&mut writer, store)?;
+        serde_json::to_writer(
+            &mut writer,
+            &StateFile {
+                snapshot: &store.snapshot,
+                journal: Some(journal),
+                requests: &store.requests,
+                queue: &store.queue,
+                next_attempt: store.next_attempt,
+            },
+        )?;
         writer.flush()?;
         file.sync_all()?;
         #[cfg(test)]
@@ -1160,6 +1478,7 @@ fn emit(
         message: message.map(str::to_owned),
         payload,
     });
+    store.appended += 1;
 }
 
 impl Handle {
@@ -1337,7 +1656,9 @@ impl Handle {
                         requests: BTreeMap::new(),
                         queue: Vec::new(),
                         next_attempt,
+                        journal: None,
                         dirty: false,
+                        appended: 0,
                     };
                     emit(&mut store, "plan_created", None, None, None);
                     store
@@ -1496,18 +1817,39 @@ impl Handle {
             .mode(0o600)
             .open(directory(&self.root).join("lock"))?;
         lock.lock_exclusive()?;
-        let old = if path(&self.root).exists() {
+        let mut old = if path(&self.root).exists() {
             let stamp = store_stamp(&self.root)?;
             match cache.take() {
                 Some(saved) if saved.stamp == stamp => Some(saved.store),
-                _ => Some(load(&self.root)?),
+                _ => Some(load_state(&self.root)?),
             }
         } else {
             *cache = None;
             None
         };
+        if let Some(store) = old.as_mut()
+            && store.journal.is_none()
+        {
+            migrate_journal(&self.root, store)?;
+        }
         let old_revision = old.as_ref().map(|s| s.snapshot.revision);
+        if let Some(store) = old.as_mut() {
+            let damaged = match store.journal.as_ref() {
+                Some(journal) => !journal_tail_ok(&self.root, journal)?,
+                None => false,
+            };
+            if damaged {
+                let journal = store.journal.as_mut().expect("checked journal");
+                if let Some(summary) = repair_journal(&self.root, journal)? {
+                    emit(store, "journal_recovered", None, None, Some(&summary));
+                }
+            }
+        }
         let (mut store, value) = f(old)?;
+        if store.journal.is_none() {
+            migrate_journal(&self.root, &mut store)?;
+        }
+        append_journal(&self.root, &mut store)?;
         if old_revision != Some(store.snapshot.revision) || store.dirty {
             write(&self.root, &store)?;
         }
@@ -1560,7 +1902,7 @@ impl Handle {
         if cache.as_ref().is_none_or(|saved| saved.stamp != stamp) {
             *cache = Some(CachedStore {
                 stamp,
-                store: load(&self.root)?,
+                store: load_state(&self.root)?,
             });
         }
         let mut snapshot = cache
@@ -2633,7 +2975,7 @@ impl Handle {
             report.starts_with(self.root.canonicalize()?.join(".execution")),
             "check report must be owned by execution"
         );
-        let hash = crate::pipeline::hash_file(&report)?;
+        let hash = crate::core::hash_file(&report)?;
         self.transact(|s| {
             let attempt = s.snapshot.attempts.get_mut(id).context("unknown check")?;
             ensure!(
@@ -2961,7 +3303,7 @@ fn hash_directory(directory: &Path) -> Result<Option<String>> {
     let mut hash = sha2::Sha256::new();
     for file in files {
         hash.update(file.strip_prefix(directory)?.to_string_lossy().as_bytes());
-        hash.update(crate::pipeline::hash_file(&file)?.as_bytes());
+        hash.update(crate::core::hash_file(&file)?.as_bytes());
     }
     Ok(Some(hex::encode(hash.finalize())))
 }
@@ -3088,10 +3430,10 @@ fn asr_fragment(root: &Path, folder: &Path, index: usize) -> Result<AsrSource> {
         Err(error) => return Err(error.into()),
     };
     let binding = AsrFragment {
-        hypothesis_sha256: crate::pipeline::hash_file(&hypothesis)?,
+        hypothesis_sha256: crate::core::hash_file(&hypothesis)?,
         alignment_sha256: alignment
             .as_deref()
-            .map(crate::pipeline::hash_file)
+            .map(crate::core::hash_file)
             .transpose()?,
     };
     Ok(AsrSource {
@@ -3403,7 +3745,7 @@ fn resolve_asr(
             safe_asr_path(root, &hypothesis)?;
             ensure!(hypothesis.is_file(), "ASR fragment must be a regular file");
             ensure!(
-                crate::pipeline::hash_file(&hypothesis)? == binding.hypothesis_sha256,
+                crate::core::hash_file(&hypothesis)? == binding.hypothesis_sha256,
                 "ASR fragment {index} content changed"
             );
             let mut binding = binding.clone();
@@ -3415,7 +3757,7 @@ fn resolve_asr(
                 safe_asr_path(root, &companion)?;
                 ensure!(companion.is_file(), "ASR companion must be a regular file");
                 ensure!(
-                    crate::pipeline::hash_file(&companion)? == *hash,
+                    crate::core::hash_file(&companion)? == *hash,
                     "ASR companion {index} content changed"
                 );
                 Some(companion)
@@ -4044,8 +4386,7 @@ fn select(s: &mut Store, id: &str, root: &Path) -> Result<()> {
                     let selected = root.join(path.strip_prefix(&artifact.path)?);
                     ensure!(
                         selected.is_file()
-                            && crate::pipeline::hash_file(&selected)?
-                                == crate::pipeline::hash_file(&path)?,
+                            && crate::core::hash_file(&selected)? == crate::core::hash_file(&path)?,
                         "historical attempt must be republished before selection"
                     );
                     checked = true;
@@ -4077,9 +4418,9 @@ fn publish_asr(root: &Path, snapshot: &Snapshot, id: &str) -> Result<()> {
     let fragments = (0..chunks.len()).collect::<Vec<_>>();
     let sources = resolve_asr(root, snapshot, id, &fragments, true, &mut BTreeSet::new())?;
     for (index, chunk) in chunks.iter().enumerate() {
-        let hypothesis: crate::pipeline::Hypothesis =
+        let hypothesis: crate::core::Hypothesis =
             serde_json::from_slice(&fs::read(&sources[&index].hypothesis)?)?;
-        crate::pipeline::validate_hypothesis(&hypothesis, chunk.end - chunk.start)?;
+        crate::core::validate_hypothesis(&hypothesis, chunk.end - chunk.start)?;
     }
     let candidate = directory(root)
         .join("selected")
@@ -4332,8 +4673,19 @@ pub(crate) fn compact_history(project: &Path) -> Result<()> {
 /// The caller must hold `.execution/lock` until its archive marker is durable.
 pub(crate) fn compact_history_locked(project: &Path) -> Result<()> {
     if path(project).exists() {
-        let store = load(project)?;
-        if store.dirty {
+        let mut store = load(project)?;
+        let mut migrated = false;
+        if store.journal.is_none() {
+            migrate_journal(project, &mut store)?;
+            migrated = true;
+        }
+        if let Some(journal) = store.journal.as_mut() {
+            let damaged = !journal_tail_ok(project, journal)?;
+            if damaged && repair_journal(project, journal)?.is_some() {
+                migrated = true;
+            }
+        }
+        if store.dirty || migrated {
             write(project, &store)?;
         }
     }
@@ -4415,7 +4767,7 @@ pub fn preview(project: &Path, request: &ControlRequest) -> Result<Preview> {
         !crate::project_storage::is_compacted(project)?,
         "project is a compacted archive; create a new project from the original audio to change controls"
     );
-    let mut store = load(project)?;
+    let mut store = load_state(project)?;
     read_current_graph(project, &mut store.snapshot)?;
     validate(&store, request)
 }
@@ -4827,8 +5179,11 @@ mod tests {
         let next_attempt_before = legacy.next_attempt;
         let revision_before = legacy.snapshot.revision;
         let receipt_before = serde_json::to_value(&legacy.snapshot.queued[0])?;
+        // The fixture is a genuine pre-journal document: inline events only.
+        legacy.journal = None;
         let legacy_bytes = serde_json::to_vec(&legacy)?;
         fs::write(path(root.path()), &legacy_bytes)?;
+        let _ = fs::remove_file(journal_path(root.path()));
 
         let readonly = events(root.path(), 0, 1000)?;
         assert_eq!(readonly.len(), legacy.events.len());
@@ -5294,11 +5649,15 @@ mod tests {
             let mut read_bytes = 0;
             let mut write_bytes = 0;
             let started = Instant::now();
-            for group in units.chunks(group_size) {
-                read_bytes += fs::metadata(path(root.path())).unwrap().len();
-                handle.units_done("review-flags", group).unwrap();
-                write_bytes += fs::metadata(path(root.path())).unwrap().len();
-            }
+            let (result, io) = measure_io(root.path(), || -> Result<()> {
+                for group in units.chunks(group_size) {
+                    read_bytes += fs::metadata(path(root.path()))?.len();
+                    handle.units_done("review-flags", group)?;
+                    write_bytes += fs::metadata(path(root.path()))?.len();
+                }
+                Ok(())
+            });
+            result.unwrap();
             let elapsed = started.elapsed();
             let store = load(root.path()).unwrap();
             assert_eq!(
@@ -5316,8 +5675,9 @@ mod tests {
             } else {
                 completion_events = Some(serialized);
             }
+            let counters = load(root.path()).unwrap().journal.unwrap();
             eprintln!(
-                "execution-scale scopes={} group={} transactions={} seconds={:.6} logical_read_bytes={} logical_write_bytes={} final_state_bytes={}",
+                "execution-scale scopes={} group={} transactions={} seconds={:.6} logical_read_bytes={} logical_write_bytes={} final_state_bytes={} journal_lines={} journal_bytes={} journal_writes={}",
                 units.len(),
                 group_size,
                 units.chunks(group_size).len(),
@@ -5325,8 +5685,306 @@ mod tests {
                 read_bytes,
                 write_bytes,
                 fs::metadata(path(root.path())).unwrap().len(),
+                counters.lines,
+                counters.bytes,
+                io.journal_writes,
             );
         }
+    }
+
+    #[test]
+    fn journal_migration_from_inline_events_is_idempotent() -> Result<()> {
+        let (root, handle) = setup();
+        handle.set_units("asr:primeline", &[0, 1, 2, 3, 4], "windows")?;
+        handle.set_units("review-flags", &[0, 1, 2], "scopes")?;
+        handle.unit_done("review-flags", 0)?;
+        let mut legacy = load(root.path())?;
+        let before = events(root.path(), 0, 1000)?;
+        legacy.journal = None;
+        let legacy_bytes = serde_json::to_vec(&legacy)?;
+        fs::write(path(root.path()), &legacy_bytes)?;
+        fs::remove_file(journal_path(root.path()))?;
+        drop(handle);
+
+        let restored = Handle::open(root.path(), &workflow::status(root.path())?)?;
+        let state: Value = serde_json::from_slice(&fs::read(path(root.path()))?)?;
+        assert!(
+            state.get("events").is_none(),
+            "state.json kept inline events"
+        );
+        assert!(state.get("journal").is_some(), "state.json has no journal");
+        let migrated = fs::read(journal_path(root.path()))?;
+        assert_eq!(
+            migrated.iter().filter(|byte| **byte == b'\n').count(),
+            before.len()
+        );
+        assert_eq!(
+            serde_json::to_value(events(root.path(), 0, 1000)?)?,
+            serde_json::to_value(&before)?
+        );
+        drop(restored);
+
+        // A crashed migration leaves the legacy document plus a complete file.
+        fs::write(path(root.path()), &legacy_bytes)?;
+        let rebuilt = Handle::open(root.path(), &workflow::status(root.path())?)?;
+        assert_eq!(fs::read(journal_path(root.path()))?, migrated);
+        let sequences = fs::read_to_string(journal_path(root.path()))?
+            .lines()
+            .map(|line| serde_json::from_str::<Event>(line).map(|event| event.sequence))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(sequences.len(), before.len());
+        assert!(sequences.windows(2).all(|window| window[0] < window[1]));
+        assert_eq!(
+            sequences.last().copied(),
+            Some(before.last().unwrap().sequence)
+        );
+        drop(rebuilt);
+        Ok(())
+    }
+
+    #[test]
+    fn journal_truncated_last_line_is_detected_and_repaired() -> Result<()> {
+        for torn in [1usize, 12] {
+            let (root, handle) = setup();
+            for duration in 1..=5 {
+                handle.set_duration(duration as f64)?;
+            }
+            let acknowledged = events(root.path(), 0, 1000)?;
+            let lost = acknowledged.last().unwrap().sequence;
+            let mut bytes = fs::read(journal_path(root.path()))?;
+            bytes.truncate(bytes.len() - torn);
+            fs::write(journal_path(root.path()), &bytes)?;
+
+            let readable = events(root.path(), 0, 1000)?;
+            assert_eq!(readable.len(), acknowledged.len() - 1);
+            assert_eq!(
+                serde_json::to_value(&readable)?,
+                serde_json::to_value(&acknowledged[..acknowledged.len() - 1])?
+            );
+            assert_eq!(snapshot(root.path())?.revision, lost);
+
+            let truncated = fs::read(journal_path(root.path()))?;
+            let tail = truncated
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |index| index + 1);
+            let dropped = truncated.len() - tail;
+            handle.set_duration(9.0)?;
+            let recovered = events(root.path(), lost - 1, 8)?;
+            let event = recovered
+                .iter()
+                .find(|event| event.kind == "journal_recovered")
+                .context("missing recovery event")?;
+            let message = event.message.as_deref().unwrap_or_default();
+            assert!(
+                message.contains(&format!("dropped {dropped} partial bytes")),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("missing sequences {lost}..={lost}")),
+                "{message}"
+            );
+            assert!(
+                message.contains(" 0 events"),
+                "a torn last line is bytes, not events: {message}"
+            );
+            let repaired = fs::read_to_string(journal_path(root.path()))?;
+            assert!(repaired.ends_with('\n'));
+            for line in repaired.lines() {
+                serde_json::from_str::<Event>(line)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn journal_append_crash_child() {
+        let Some(root) = std::env::var_os("SHUM_TEST_CHECKPOINT_ROOT") else {
+            return;
+        };
+        let handle = Handle {
+            root: PathBuf::from(root),
+            guard: Arc::new(Mutex::new(None)),
+            review_clock: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        handle.units_done("review-flags", &[0, 1, 2]).unwrap();
+        panic!("checkpoint crash injection did not fire");
+    }
+
+    #[test]
+    fn compaction_repairs_a_damaged_journal_and_keeps_the_counters_true() -> Result<()> {
+        let (root, handle) = setup();
+        for duration in 1..=5 {
+            handle.set_duration(duration as f64)?;
+        }
+        let mut bytes = fs::read(journal_path(root.path()))?;
+        bytes.extend_from_slice(b"{\"truncated\":");
+        fs::write(journal_path(root.path()), &bytes)?;
+        let damaged = load(root.path())?.journal.context("missing journal")?;
+        assert_ne!(damaged.bytes, bytes.len() as u64);
+
+        compact_history(root.path())?;
+        let repaired = load(root.path())?.journal.context("missing journal")?;
+        let file = fs::read(journal_path(root.path()))?;
+        assert_eq!(repaired.bytes, file.len() as u64);
+        assert_eq!(file.last(), Some(&b'\n'));
+        assert_eq!(
+            repaired.lines,
+            file.split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .count() as u64
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn journal_unacknowledged_tail_is_dropped_not_duplicated() -> Result<()> {
+        let (root, handle) = setup();
+        handle.set_units("review-flags", &[0, 1, 2], "scopes")?;
+        handle.begin_stage("review-flags")?;
+        let before = handle.snapshot()?.revision;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "execution::tests::journal_append_crash_child"])
+            .env("SHUM_TEST_CHECKPOINT_ROOT", root.path())
+            .env("SHUM_TEST_CHECKPOINT_CRASH", "after_journal_append")
+            .output()?;
+        assert_eq!(status.status.code(), Some(86), "{:?}", status);
+        let committed = load(root.path())?;
+        assert_eq!(committed.snapshot.revision, before);
+        assert!(
+            events(root.path(), 0, 1000)?
+                .iter()
+                .all(|event| event.sequence <= before)
+        );
+
+        handle.units_done("review-flags", &[0, 1, 2])?;
+        let store = load(root.path())?;
+        assert_eq!(
+            store.snapshot.stages["review-flags"].done,
+            BTreeSet::from([0, 1, 2])
+        );
+        let completions = store
+            .events
+            .iter()
+            .filter(|event| event.kind == "unit_done")
+            .map(|event| event.message.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(completions.len(), 3);
+        assert_eq!(
+            completions,
+            vec![Some("0".into()), Some("1".into()), Some("2".into())]
+        );
+        let sequences = store
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>();
+        assert!(sequences.windows(2).all(|window| window[0] < window[1]));
+        assert_eq!(
+            store.journal.as_ref().unwrap().last_sequence,
+            store.snapshot.revision
+        );
+        let recovered = store
+            .events
+            .iter()
+            .find(|event| event.kind == "journal_recovered")
+            .context("missing recovery event for the unacknowledged tail")?;
+        let message = recovered.message.as_deref().unwrap_or_default();
+        assert!(message.contains("dropped 0 partial bytes"), "{message}");
+        assert!(
+            !message.contains(" 0 events"),
+            "the three uncommitted lines must be counted as dropped events: {message}"
+        );
+        assert_eq!(
+            store.journal.as_ref().unwrap().lines,
+            store.events.len() as u64
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn journal_state_stays_small_while_the_journal_grows() -> Result<()> {
+        let (root, handle) = setup();
+        handle.set_units("review-flags", &[0], "scopes")?;
+        let mut size_after_ten = 0;
+        let (result, io) = measure_io(root.path(), || -> Result<()> {
+            for index in 0..10_000usize {
+                handle.set_units("review-flags", &[index], "scopes")?;
+                handle.unit_done("review-flags", index)?;
+                if index == 9 {
+                    size_after_ten = fs::metadata(path(root.path()))?.len();
+                }
+            }
+            Ok(())
+        });
+        result?;
+        let store = load(root.path())?;
+        let journal = store.journal.clone().context("missing journal")?;
+        let state_len = fs::metadata(path(root.path()))?.len();
+        assert!(state_len < 64 * 1024, "state document is {state_len} bytes");
+        assert!(
+            state_len.abs_diff(size_after_ten) * 10 <= size_after_ten,
+            "state grew from {size_after_ten} to {state_len} bytes"
+        );
+        assert_eq!(journal.lines, store.snapshot.revision);
+        assert_eq!(
+            journal.bytes,
+            fs::metadata(journal_path(root.path()))?.len()
+        );
+        assert_eq!(journal.last_sequence, store.snapshot.revision);
+        assert!(io.write_bytes <= io.writes * (state_len + 4096));
+        assert!(io.journal_writes > 0);
+
+        let mut after = 0;
+        let mut sequences = Vec::new();
+        loop {
+            let page = events(root.path(), after, 1000)?;
+            let Some(last) = page.last().map(|event| event.sequence) else {
+                break;
+            };
+            sequences.extend(page.into_iter().map(|event| event.sequence));
+            after = last;
+        }
+        assert_eq!(sequences, (1..=store.snapshot.revision).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn journal_lost_file_is_recovered_loudly_without_inventing_events() -> Result<()> {
+        let (root, handle) = setup();
+        for duration in 1..=3 {
+            handle.set_duration(duration as f64)?;
+        }
+        let revision = handle.snapshot()?.revision;
+        fs::remove_file(journal_path(root.path()))?;
+        assert_eq!(snapshot(root.path())?.revision, revision);
+        assert!(events(root.path(), 0, 1000)?.is_empty());
+
+        handle.units_done("review-flags", &[])?;
+        assert_eq!(handle.snapshot()?.revision, revision + 1);
+        let stored = load(root.path())?;
+        assert_eq!(stored.events.len(), 1);
+        let event = &stored.events[0];
+        assert_eq!(event.kind, "journal_recovered");
+        assert_eq!(event.sequence, revision + 1);
+        let message = event.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains(&format!("missing sequences 1..={revision}")),
+            "{message}"
+        );
+        let bytes = fs::read(journal_path(root.path()))?;
+        assert!(bytes.ends_with(b"\n"));
+        assert_eq!(
+            fs::read_to_string(journal_path(root.path()))?
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            serde_json::to_value(events(root.path(), 0, 1000)?)?,
+            serde_json::to_value(&stored.events)?
+        );
+        Ok(())
     }
 
     #[test]
@@ -6663,7 +7321,7 @@ mod tests {
             "old TDT"
         );
         assert_eq!(
-            crate::pipeline::hash_file(&artifact.path.join(ASR_VERSION_MANIFEST))?,
+            crate::core::hash_file(&artifact.path.join(ASR_VERSION_MANIFEST))?,
             artifact.sha256
         );
         let (stage_hash, fingerprint) =
@@ -6763,7 +7421,7 @@ mod tests {
         assert_eq!(report.windows[0].index, 2);
         assert_eq!(
             report.sources["primeline/00002.json"],
-            crate::pipeline::hash_file(&input.join("00002.json"))?
+            crate::core::hash_file(&input.join("00002.json"))?
         );
         assert!(!report.sources.contains_key("primeline/00000.json"));
         assert_eq!(
@@ -7039,7 +7697,7 @@ mod tests {
         );
         assert_eq!(
             report.sources["primeline/00002.json"],
-            crate::pipeline::hash_file(&handle.retry_output(&retry.attempt_id).join("00002.json"))?
+            crate::core::hash_file(&handle.retry_output(&retry.attempt_id).join("00002.json"))?
         );
         Ok(())
     }
@@ -7212,7 +7870,7 @@ mod tests {
         fs::remove_file(folder.join(ASR_VERSION_MANIFEST))?;
         let mut hash = sha2::Sha256::new();
         hash.update(2usize.to_le_bytes());
-        hash.update(crate::pipeline::hash_file(&folder.join("00002.json"))?.as_bytes());
+        hash.update(crate::core::hash_file(&folder.join("00002.json"))?.as_bytes());
         handle.transact(|store| {
             store
                 .snapshot
