@@ -1,4 +1,102 @@
-# Diarization adapter (pyannote Community-1)
+# Diarization backends
+
+## Nemotron V3 CPU (recommended for new installations)
+
+`nemotron_worker.py` uses Python 3.10+ stdlib and a local native executable.
+Existing configs without `diarization.engine` retain pyannote. Existing explicit
+engines and custom adapters are preserved by onboarding.
+
+Supported artifacts:
+
+* Native source: NVIDIA/NeMo-Speech.cpp commit
+  `8c15060bf0a71d7ac4f089931f2de65418b37128`, version `0.1.0`.
+* Weights: `nvidia/Nemotron-3-Diarization` revision
+  `f667ed73aee57d40cc39428eb768b4fd87a0a29e`,
+  `Nemotron-3-Diarization.q8_0.gguf`, SHA256
+  `08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1`.
+* Preset: `v3-offline`, CPU, four compute threads. This is not `--offline`.
+  The pinned runtime fixes its compute thread count; other values are rejected.
+
+Install weights only after explicit download consent, using
+`shum models install-pinned --role diarization` with the above repo/revision.
+The manager downloads only the GGUF, model card (including OpenMDW-1.1
+licensing information), and configuration, not unrelated large checkpoints.
+It writes the usual `.shum-manifest.json` and rejects untested revisions/hashes.
+Model updates must wait for qualification of a new pinned profile.
+
+Existing verified local weights can be imported without network access,
+native inference or configuration changes:
+
+```bash
+python3 /LOCAL/runtime/RELEASE/scripts/provision-nemotron.py \
+  --model /EXISTING/Nemotron-3-Diarization.q8_0.gguf \
+  --import-model-to /MODELS/diarization/f667ed73aee57d40cc39428eb768b4fd87a0a29e \
+  --import-model-only
+```
+
+The helper verifies the pinned SHA256 before and after copying and atomically
+publishes the standard model-manager manifest. It refuses an existing
+destination. Set the model spec's path to this revision directory explicitly;
+the helper never activates it or edits config.
+
+Provision the native runtime separately, after weights are installed:
+
+```bash
+python3 /LOCAL/runtime/RELEASE/scripts/provision-nemotron.py \
+  --destination /LOCAL/runtime/native/nemotron \
+  --model /MODELS/diarization/f667ed73aee57d40cc39428eb768b4fd87a0a29e/Nemotron-3-Diarization.q8_0.gguf \
+  --allow-source-download
+```
+
+This explicitly consents to fetching pinned source and its ggml submodule.
+Requirements: Linux, Git, CMake 3.26+, C++ compiler, build tools, and native
+system C/C++/OpenMP libraries. Use `--jobs` to bound build parallelism.
+For a previously tested local build, replace `--allow-source-download` with
+`--source /SOURCE --build-dir /BUILD`; neither directory remains a runtime
+dependency. The destination must be new; provisioning never overwrites a
+running installation. Package first-party/ggml shared libraries beside the
+binary, retain Apache-2.0 LICENSE/NOTICE, ggml MIT license, and third-party
+notices. Do not redistribute weights without preserving their separate
+OpenMDW-1.1 terms. Distribution ships this reproducible helper, not an
+unqualified native binary.
+
+Provisioning checks source commit, clean tracked files, resolved packaged
+libraries and native version, then runs a one-second local PCM16 probe against
+the pinned weights. A version/model-info check alone is insufficient: old
+runtime builds failed on `pre_ln` at actual inference. The runtime manifest
+records successful inference, model hash, preset and hashes of every packaged
+binary/library/license. The adapter verifies this manifest and weights on
+each invocation.
+
+Configure `engine = "nemotron"`, `program = "python3"`, the installed
+`nemotron_worker.py` script, `threads = 4`, and
+`args = ["--native-program", "/LOCAL/runtime/native/nemotron/bin/nemo-speech",
+"--preset", "v3-offline"]`. Keep the model directory in configured model
+storage, not a checkout/cache/study directory. No adapter invocation downloads
+anything or changes config.
+
+The CLI accepts `--model DIR_OR_GGUF --input WAV --output JSON --threads 4`
+plus the native program and preset above. It requires mono PCM16, 16 kHz WAV.
+Native overlapping turns retain numeric IDs as `speaker_N`;
+`exclusive_turns` is empty, never fabricated. Silent input may produce empty
+turns. The unmodified native response is saved to `OUTPUT.native.json`.
+`OUTPUT.normalization.json` records source-backed centered FFT geometry,
+duration-specific frame horizon and each permitted endpoint correction.
+Starts at/beyond duration and ends beyond the padded horizon plus JSON
+rounding fail. Validated output is published atomically.
+
+The native runtime has no operation counters. The adapter reports their
+absence explicitly, never synthesizes percentage, rate or ETA, and logs
+normalization only after actual inference. Cancellation stays in the parent's
+owned process group and terminates its native child; temporary staging is
+removed and no result is published on failure. Native diagnostics are not
+echoed into application logs.
+
+Run lightweight coverage without weights or a native build:
+`python3 -m unittest discover -s adapters/diarization/tests -p test_nemotron.py`.
+Native speed evidence does not establish human-annotated diarization accuracy.
+
+## Pyannote Community-1 (legacy/default when engine is absent)
 
 Isolated, self-contained Python CLI adapter that runs offline speaker
 diarization on CPU using a locally installed
@@ -8,6 +106,10 @@ or the Rust codebase — it communicates only through its CLI arguments and
 the JSON file it writes.
 
 ## Guarantees
+
+The ongoing CPU speed, quality, and result-delivery investigation is tracked
+in the [diarization study state](../../docs/DIARIZATION-STUDY.md). It records
+acceptance gates, prior evidence, unresolved work, and safe continuation.
 
 * **Offline**: sets `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`,
   `HF_DATASETS_OFFLINE=1` before any network-capable library is imported, so

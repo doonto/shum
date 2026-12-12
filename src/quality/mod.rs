@@ -401,14 +401,28 @@ pub fn inspect_inputs(
         "recorded_original_input_sha256".into(),
         state.input_sha256.clone(),
     );
+    let wav = project.join("audio.wav");
+    if wav.exists() {
+        contained_input(project, &wav)?;
+    }
     let chunks_path = project.join("chunks.json");
-    for name in ["chunks.json", "resource-events.jsonl", "diarization.json"] {
+    for name in ["resource-events.jsonl", "diarization.json"] {
         let path = project.join(name);
         if path.exists() {
             contained_input(project, &path)?;
         }
     }
-    let chunks: Vec<Interval> = if chunks_path.exists() {
+    let chunks: Vec<Interval> = if state.whole_file() {
+        if wav.exists() {
+            vec![Interval {
+                start: 0.0,
+                end: crate::audio::normalized_wav_duration(&wav)?,
+            }]
+        } else {
+            Vec::new()
+        }
+    } else if chunks_path.exists() {
+        contained_input(project, &chunks_path)?;
         read_json(&chunks_path)?
     } else {
         Vec::new()
@@ -445,7 +459,13 @@ pub fn inspect_inputs(
             && chunk.end > chunk.start),
         "invalid diagnostic chunk bounds"
     );
-    fingerprint(&chunks_path, &mut sources, "chunks.json")?;
+    if !state.whole_file() {
+        fingerprint(&chunks_path, &mut sources, "chunks.json")?;
+    }
+    sources.insert(
+        "asr_intervals".into(),
+        hash_bytes(&serde_json::to_vec(&chunks)?),
+    );
     fingerprint(
         &project.join("workflow.json"),
         &mut sources,
@@ -461,9 +481,7 @@ pub fn inspect_inputs(
         &mut sources,
         "diarization.json",
     )?;
-    let wav = project.join("audio.wav");
     if wav.exists() {
-        contained_input(project, &wav)?;
         sources.insert("audio.wav_cache_metadata".into(), file_signature(&wav)?);
     }
     if state.input.exists() {
@@ -529,7 +547,7 @@ pub fn inspect_inputs(
             previous.policy_sha256 == policy_sha256
                 && previous.sources.get("audio.wav_cache_metadata")
                     == sources.get("audio.wav_cache_metadata")
-                && previous.sources.get("chunks.json") == sources.get("chunks.json")
+                && previous.sources.get("asr_intervals") == sources.get("asr_intervals")
         });
     let audio = if audio_cached {
         previous
@@ -772,6 +790,10 @@ pub fn inspect(project: &Path, settings: &Settings) -> Result<Report> {
         .open(project.join(".workflow.lock"))?;
     lock.try_lock_exclusive()
         .context("project is already in use")?;
+    ensure!(
+        !crate::project_storage::is_compacted(project)?,
+        "project working data was compacted; read the saved quality report or diagnostics archive; use a new project to recompute diagnostics"
+    );
     inspect_locked(project, settings, true).inspect_err(|error| {
         if let Err(write_error) = persist_failure(project, error) {
             eprintln!("Cannot persist quality diagnostic failure: {write_error:#}");

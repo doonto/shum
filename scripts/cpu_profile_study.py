@@ -101,9 +101,11 @@ def sample(roots):
     return measured
 
 
-def foreign_model_processes(excluded):
+def foreign_model_processes(excluded, roots=()):
     blocked = []
-    for pid, row in process_table().items():
+    table = process_table()
+    excluded = set(excluded) | owned_pids(table, roots)
+    for pid, row in table.items():
         if pid in excluded or row["state"] == "Z":
             continue
         if row["name"] not in ("python", "python3", "shum", "qwen-native-worker", "whisper-cli"):
@@ -179,7 +181,7 @@ def verify_stats(passport):
             raise ValueError(f"Pinned artifact metadata changed: {name}")
 
 
-def run(spec, output, passport):
+def run(spec, output, passport, *, ignore_background_cpu=False):
     if output.exists():
         raise ValueError(f"Refusing to overwrite trial: {output}")
     output.mkdir(parents=True, mode=0o700)
@@ -213,10 +215,15 @@ def run(spec, output, passport):
               "initial_memory": initial, "limits": limits, "completed_indices": [],
               "resource_samples": [], "peak_rss_kib": 0, "peak_processes": 0,
               "peak_kernel_threads": 0, "owned_pids": [], "foreign_model_processes": busy}
+    report["background_cpu_policy"] = (
+        "telemetry_only" if ignore_background_cpu else "abort_on_interference"
+    )
     report["initial_background_cpu_cores"] = initial_background
-    if busy or initial_background >= 1.5 or initial["available_kib"] < (spec["estimated_peak_mib"] + 4096) * 1024:
+    if (busy or (not ignore_background_cpu and initial_background >= 1.5)
+            or initial["available_kib"] < (spec["estimated_peak_mib"] + 4096) * 1024):
         report["reason"] = ("foreign_model_running" if busy else
-                            "foreign_heavy_cpu" if initial_background >= 1.5 else
+                            "foreign_heavy_cpu"
+                            if not ignore_background_cpu and initial_background >= 1.5 else
                             "insufficient_memory_plus_4_gib_reserve")
         study.write_json(output / "summary.json", report)
         return report
@@ -277,12 +284,15 @@ def run(spec, output, passport):
             if reason:
                 report.update(status="resource_abort", reason=reason)
                 break
-            other = foreign_model_processes(current["owned_pids"] + [os.getpid(), os.getppid()])
+            other = foreign_model_processes(
+                [os.getpid(), os.getppid()], roots=roots,
+            )
             if other:
                 report.update(status="external_interference", reason="foreign_model_started",
                               interfering_processes=other)
                 break
-            if background_busy_since is not None and time.monotonic() - background_busy_since >= 5:
+            if (not ignore_background_cpu and background_busy_since is not None
+                    and time.monotonic() - background_busy_since >= 5):
                 report.update(status="external_interference", reason="sustained_foreign_heavy_cpu")
                 break
             if elapsed >= limit:
@@ -407,8 +417,15 @@ def main():
     parser.add_argument("--spec", type=Path, required=True)
     parser.add_argument("--passport", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--ignore-background-cpu", action="store_true",
+        help="Record unrelated CPU load without blocking or aborting; retain all other guards",
+    )
     args = parser.parse_args()
-    report = run(study.read_json(args.spec), args.output, study.read_json(args.passport))
+    report = run(
+        study.read_json(args.spec), args.output, study.read_json(args.passport),
+        ignore_background_cpu=args.ignore_background_cpu,
+    )
     print(json.dumps({k: report.get(k) for k in
                       ("status", "reason", "elapsed_seconds", "cpu_seconds", "peak_rss_kib",
                        "completed_indices", "full_speed_gate")}))

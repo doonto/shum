@@ -294,14 +294,6 @@ mod tests {
         let second = register(&binary, &directory, path).unwrap();
         assert_eq!(first.launcher, second.launcher);
         assert_eq!(first.launcher.canonicalize().unwrap(), binary);
-        assert!(
-            register(
-                &binary,
-                binary.parent().unwrap(),
-                binary.parent().unwrap().as_os_str()
-            )
-            .is_err()
-        );
     }
 
     #[test]

@@ -4,6 +4,32 @@
 # Optional: review_rules = "rules.txt" (domain vocabulary/style for the LLM;
 # cannot override the rule against inventing words).
 
+[storage]
+# Completed projects retain source audio, exports and verified compressed diagnostics.
+# Keep true only when editable working checkpoints are required after completion.
+keep_working_data = false
+
+# Optional model-specific layout for NEW projects (exactly one selected ASR).
+# Existing projects retain their saved layout; change it only with an explicit
+# audio/chunks rerun, which also invalidates dependent ASR and paid review.
+# After a layout rerun, ordinary resume does not invoke paid review:
+# authorize it separately with `project rerun <project> --step review`.
+# primeLine local-attention export ([256,256]) can use one whole-file ASR source
+# with independent bounded acoustic windows. The adapter must declare and
+# verify --require-local-attention; old global exports cannot use this layout.
+# [processing]
+# model = "primeline"
+# [processing.processing]
+# mode = "whole_file"
+# max_seconds = 10800.0
+# min_available_mib = 8192
+# [processing.processing.alignment]
+# block_seconds = 28.0
+# overlap_seconds = 0.8
+# This maximum is an explicit resource guard, not a speed/quality guarantee.
+# ASR reads normalized audio.wav once; acoustic windows use sample ranges.
+# TDT emission anchors partition text ownership, never invent word endpoints.
+
 # Advisory diagnostics do not change text or start ASR retries/LLM calls.
 # Additional audio/text thresholds are optional; defaults are preliminary,
 # not calibrated measures of transcription accuracy.
@@ -96,6 +122,15 @@ threads = 6
 # threads = 6
 
 [diarization]
+# Absent engine retains legacy pyannote. New onboarding recommends Nemotron.
+# Explicit native profile (after model install-pinned and native provisioning):
+# engine = "nemotron"
+# program = "python3"
+# script = "/LOCAL/runtime/VERSION/adapters/diarization/nemotron_worker.py"
+# args = ["--native-program", "/LOCAL/runtime/native/nemotron/bin/nemo-speech",
+#         "--preset", "v3-offline"]
+# Native model repo = "nvidia/Nemotron-3-Diarization", revision =
+# "f667ed73aee57d40cc39428eb768b4fd87a0a29e"; path is its managed directory.
 program = "adapters/diarization/.venv/bin/python"
 script = "adapters/diarization/main.py"
 threads = 4
@@ -110,6 +145,11 @@ max_asr_workers = 3
 # Serialize different ASR models while allowing each model's measured replicas.
 # Unlike --sequential-asr, this does not force one process per model.
 sequential_asr_roles = false
+# Opt-in: overlap one selected single-worker ASR with diarization when both
+# need fresh output. Requires a measured positive diarization estimate below.
+# RAM must cover both estimates plus reserve; configured threads must fit
+# available_parallelism. Multiple ASR workers/IDs and offload roles stay serial.
+overlap_diarization = false
 oom_retries = 2
 # Optional: enable CPU/disk offload for configured Whisper/Qwen main.py roles. Directory
 # must be private (0700) and outside original model snapshots.
@@ -130,6 +170,8 @@ supervise_asr_with_systemd = false
 primeline = 6000
 flix = 10500
 qwen = 13500
+# Required only when overlap_diarization is enabled; measure the active model.
+# diarization = 1024 # example Native Nemotron Q8_0, not a pyannote estimate
 # Required for each additional [asr.ID] (measure on your machine):
 # meeting_whisper = 10500
 # interview_whisper = 10500
@@ -150,7 +192,7 @@ qwen = 7000
 # Onboarding enables review only after choosing a provider, or saves it as
 # unavailable when the user explicitly chooses to configure access later.
 # Providers: codex, copilot, custom. Authentication stays in the provider CLI.
-# Custom args accept {output}/{model}; probe_args must return SHUM_READY
+# Custom args accept {output}/{model}/{reasoning_effort}; probe_args must return SHUM_READY
 # for the fixed technical prompt on stdin, without project data.
 [llm]
 enabled = false
@@ -158,4 +200,5 @@ provider = "codex"
 program = "codex"
 args = []
 # model = "your-provider-model"
+# reasoning_effort = "medium"
 # probe_args = ["your-probe-subcommand"]

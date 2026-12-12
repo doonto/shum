@@ -9,6 +9,38 @@ use sha2::{Digest, Sha256};
 use crate::config::Config;
 
 const FILES: &[(&str, &str)] = &[
+    (
+        "adapters/alignment/__init__.py",
+        include_str!("../adapters/alignment/__init__.py"),
+    ),
+    (
+        "adapters/alignment/worker.py",
+        include_str!("../adapters/alignment/worker.py"),
+    ),
+    (
+        "adapters/alignment/core.py",
+        include_str!("../adapters/alignment/core.py"),
+    ),
+    (
+        "adapters/alignment/backends.py",
+        include_str!("../adapters/alignment/backends.py"),
+    ),
+    (
+        "adapters/alignment/README.md",
+        include_str!("../adapters/alignment/README.md"),
+    ),
+    (
+        "adapters/alignment/requirements-cpu.txt",
+        include_str!("../adapters/alignment/requirements-cpu.txt"),
+    ),
+    (
+        "adapters/diarization/nemotron_worker.py",
+        include_str!("../adapters/diarization/nemotron_worker.py"),
+    ),
+    (
+        "scripts/provision-nemotron.py",
+        include_str!("../scripts/provision-nemotron.py"),
+    ),
     ("README.md", include_str!("../README.md")),
     (
         "adapters/asr/main.py",
@@ -73,6 +105,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../adapters/asr/primeline_onnx_worker.py"),
     ),
     (
+        "adapters/asr/primeline_local_features.py",
+        include_str!("../adapters/asr/primeline_local_features.py"),
+    ),
+    (
         "adapters/asr/primeline_onnx_README.md",
         include_str!("../adapters/asr/primeline_onnx_README.md"),
     ),
@@ -95,6 +131,14 @@ const FILES: &[(&str, &str)] = &[
     (
         "adapters/asr/turbo_README.md",
         include_str!("../adapters/asr/turbo_README.md"),
+    ),
+    (
+        "adapters/asr/turbo_ct2_README.md",
+        include_str!("../adapters/asr/turbo_ct2_README.md"),
+    ),
+    (
+        "adapters/asr/turbo_onnx_README.md",
+        include_str!("../adapters/asr/turbo_onnx_README.md"),
     ),
     (
         "adapters/asr/turbo_requirements.txt",
@@ -150,6 +194,39 @@ pub fn bundled_file(path: &str) -> Option<&'static str> {
 }
 
 pub const TEMPLATE: &str = include_str!("../shum.example.toml");
+
+pub fn runtime_has_original_contents(destination: &Path) -> Result<bool> {
+    if !destination.is_dir() || fs::symlink_metadata(destination)?.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let version = match fs::read_to_string(destination.join(".complete")) {
+        Ok(version) => version,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("cannot read runtime completion marker"),
+    };
+    let root = destination.canonicalize()?;
+    let mut digest = Sha256::new();
+    // Older bundles may lack files added in this release; their directory hash
+    // still identifies the original contents, unlike comparison with today's files.
+    for (name, _) in FILES {
+        let path = destination.join(name);
+        let contents = match fs::read(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot verify runtime {}", path.display()));
+            }
+        };
+        if !path.canonicalize()?.starts_with(&root) {
+            return Ok(false);
+        }
+        digest.update(name.as_bytes());
+        digest.update(contents);
+    }
+    let expected = format!("{}-{}", version, &hex::encode(digest.finalize())[..12]);
+    Ok(destination.file_name().and_then(|name| name.to_str()) == Some(expected.as_str()))
+}
 
 pub fn runtime_dir(root: &Path) -> Result<PathBuf> {
     let mut digest = Sha256::new();
@@ -337,6 +414,18 @@ pub fn prepare_environments(root: &Path, runtime: &Path, config: &Config) -> Res
             fs::write(marker, runtime.to_str().context("non-UTF8 runtime path")?)?;
         }
     }
+    if config.diarization_engine()? == "nemotron" {
+        if config.diarization.script == runtime.join("adapters/diarization/nemotron_worker.py") {
+            eprintln!(
+                "Nemotron uses stdlib Python and a separately provisioned native runtime; \
+                 run scripts/provision-nemotron.py with the pinned model before inference. \
+                 No native source or weights are downloaded by environment setup."
+            );
+        } else {
+            eprintln!("diarization: custom Nemotron adapter is preserved unchanged");
+        }
+        return Ok(());
+    }
     let venv = environments.join("diarization");
     if config.diarization.script != runtime.join("adapters/diarization/main.py")
         || config.diarization.program != venv.join("bin/python")
@@ -399,8 +488,88 @@ fn run_uv<const N: usize>(args: [&str; N], context: Option<(&Path, &Path)>) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(crate) fn old_runtime(root: &Path) -> PathBuf {
+        let staging = root.join("runtime/old");
+        fs::create_dir_all(&staging).unwrap();
+        let mut digest = Sha256::new();
+        for (name, contents) in FILES {
+            // Simulate older adapter implementations and a file added later.
+            if *name == "adapters/asr/turbo_onnx_README.md"
+                || name.starts_with("adapters/alignment/")
+            {
+                continue;
+            }
+            let contents = if matches!(
+                *name,
+                "adapters/asr/main.py" | "adapters/diarization/main.py"
+            ) {
+                "# original adapter from an older release\n"
+            } else {
+                contents
+            };
+            let path = staging.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+            digest.update(name.as_bytes());
+            digest.update(contents.as_bytes());
+        }
+        fs::write(staging.join(".complete"), "0.0.1").unwrap();
+        let destination = root
+            .join("runtime")
+            .join(format!("0.0.1-{}", &hex::encode(digest.finalize())[..12]));
+        fs::rename(staging, &destination).unwrap();
+        destination
+    }
+
+    #[test]
+    fn old_runtime_identity_rejects_local_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = old_runtime(temp.path());
+        assert!(!runtime.join("adapters/alignment").exists());
+        assert!(runtime_has_original_contents(&runtime).unwrap());
+        fs::write(runtime.join("adapters/asr/main.py"), "# custom\n").unwrap();
+        assert!(!runtime_has_original_contents(&runtime).unwrap());
+    }
+
+    #[test]
+    fn alignment_package_is_complete_and_reference_bound() {
+        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+            assert!(
+                bundled_file(&format!("adapters/alignment/{name}")).is_some(),
+                "missing alignment runtime module: {name}"
+            );
+        }
+        assert!(bundled_file("adapters/alignment/requirements-cpu.txt").is_some());
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = publish_runtime(temp.path()).unwrap();
+        assert!(runtime_has_original_contents(&runtime).unwrap());
+        fs::write(runtime.join("adapters/alignment/core.py"), "# modified\n").unwrap();
+        assert!(!runtime_has_original_contents(&runtime).unwrap());
+    }
+
+    #[test]
+    fn bundled_assets_do_not_embed_private_build_paths() {
+        let checkout = std::env::current_dir().unwrap();
+        let mut paths = vec![checkout];
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            if home.is_absolute() && home != Path::new("/") {
+                paths.push(home);
+            }
+        }
+        for (name, contents) in FILES {
+            for path in &paths {
+                assert!(
+                    !contents.contains(path.to_str().unwrap()),
+                    "bundled asset {name} embeds private path {}",
+                    path.display()
+                );
+            }
+        }
+    }
 
     #[test]
     fn bundle_publishes_atomically_and_reuses_existing_runtime() {
@@ -419,6 +588,8 @@ mod tests {
         );
         assert!(first.join("adapters/asr/turbo_worker.py").is_file());
         assert!(first.join("adapters/asr/turbo_requirements.txt").is_file());
+        assert!(first.join("adapters/asr/turbo_ct2_README.md").is_file());
+        assert!(first.join("adapters/asr/turbo_onnx_README.md").is_file());
         assert!(first.join("scripts/flix_study.py").is_file());
         assert_eq!(publish_runtime(temp.path()).unwrap(), first);
         fs::remove_file(first.join(".complete")).unwrap();

@@ -6,6 +6,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::ModelSpec;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordingLanguage {
+    De,
+    Ru,
+    Mixed,
+}
+
+impl RecordingLanguage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::De => "de",
+            Self::Ru => "ru",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Adapter {
     pub program: PathBuf,
@@ -40,6 +58,8 @@ pub struct Llm {
     pub provider: LlmProvider,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub probe_args: Option<Vec<String>>,
 }
@@ -66,6 +86,7 @@ impl Default for Llm {
             enabled: false,
             provider: LlmProvider::Auto,
             model: None,
+            reasoning_effort: None,
             probe_args: None,
         }
     }
@@ -88,10 +109,28 @@ impl Llm {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Alignment {
+    pub program: PathBuf,
+    pub package_root: PathBuf,
+    pub resources: PathBuf,
+    #[serde(default)]
+    pub capture_tdt_roles: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Storage {
+    /// Retain resumable working artifacts after successful export.
+    #[serde(default)]
+    pub keep_working_data: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub models: Vec<ModelSpec>,
     pub asr: BTreeMap<String, Adapter>,
     pub diarization: Adapter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<Alignment>,
     #[serde(default)]
     pub llm: Llm,
     #[serde(default)]
@@ -100,6 +139,10 @@ pub struct Config {
     pub resources: Resources,
     #[serde(default)]
     pub quality: crate::quality::Settings,
+    #[serde(default)]
+    pub storage: Storage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing: Option<crate::audio::ProcessingPlan>,
     #[serde(skip)]
     pub asr_selection: Option<Vec<String>>,
 }
@@ -194,6 +237,7 @@ pub struct Resources {
     pub max_asr_workers: usize,
     pub max_parallel_asr_models: Option<usize>,
     pub sequential_asr_roles: bool,
+    pub overlap_diarization: bool,
     pub estimated_peak_mib: BTreeMap<String, u64>,
     pub asr_worker_counts: BTreeMap<String, usize>,
     pub asr_worker_peak_mib: BTreeMap<String, u64>,
@@ -214,6 +258,7 @@ impl Default for Resources {
             max_asr_workers: 3,
             max_parallel_asr_models: None,
             sequential_asr_roles: false,
+            overlap_diarization: false,
             estimated_peak_mib: [
                 ("primeline".to_owned(), 6000),
                 ("flix".to_owned(), 10500),
@@ -236,6 +281,25 @@ impl Default for Resources {
 }
 
 impl Config {
+    pub fn processing_plan(
+        &self,
+        roles: &[String],
+    ) -> Result<Option<crate::audio::ProcessingPlan>> {
+        let Some(plan) = &self.processing else {
+            return Ok(None);
+        };
+        plan.validate()?;
+        ensure!(
+            roles.len() == 1 && roles[0] == plan.model,
+            "model-specific processing requires exactly the configured ASR role {}",
+            plan.model
+        );
+        ensure!(
+            self.asr_engine(&plan.model)? != "whisper",
+            "model-specific processing does not support Whisper"
+        );
+        Ok(Some(plan.clone()))
+    }
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
@@ -277,6 +341,15 @@ impl Config {
                 .max_parallel_asr_models
                 .is_none_or(|limit| limit > 0),
             "resources.max_parallel_asr_models must be positive"
+        );
+        ensure!(
+            !config.resources.overlap_diarization
+                || config
+                    .resources
+                    .estimated_peak_mib
+                    .get("diarization")
+                    .is_some_and(|peak| *peak > 0),
+            "resources.overlap_diarization requires a positive resources.estimated_peak_mib.diarization"
         );
         for (role, &count) in &config.resources.asr_worker_counts {
             if config.asr.contains_key(role) {
@@ -335,6 +408,7 @@ impl Config {
                 );
             }
         }
+        config.diarization_engine()?;
         for role in &config.resources.offload_roles {
             if let Some(adapter) = config.asr.get(role) {
                 ensure!(
@@ -377,6 +451,34 @@ impl Config {
                 "adapter max_in_flight must be between 1 and 4"
             );
         }
+        if let Some(alignment) = &mut config.alignment {
+            ensure!(
+                !alignment.program.as_os_str().is_empty(),
+                "alignment.program must be set"
+            );
+            ensure!(
+                !alignment.package_root.as_os_str().is_empty(),
+                "alignment.package_root must be set"
+            );
+            ensure!(
+                !alignment.resources.as_os_str().is_empty(),
+                "alignment.resources must be set"
+            );
+            alignment.program = resolve_command(&root, &alignment.program);
+            alignment.package_root = resolve(&root, &alignment.package_root);
+            alignment.resources = resolve(&root, &alignment.resources);
+            for (index, role) in alignment.capture_tdt_roles.iter().enumerate() {
+                ensure!(
+                    config.asr.contains_key(role),
+                    "unknown alignment.capture_tdt_roles role: {role}"
+                );
+                ensure!(
+                    !alignment.capture_tdt_roles[..index].contains(role),
+                    "duplicate alignment.capture_tdt_roles role: {role}"
+                );
+            }
+            crate::workflow::AlignmentIdentity::from_config(alignment)?;
+        }
         if config.llm.enabled {
             ensure!(
                 !config.llm.program.as_os_str().is_empty(),
@@ -400,6 +502,36 @@ impl Config {
                         .any(|arg| arg.contains("{model}")),
                 "llm.model is required when arguments use {{model}}"
             );
+            ensure!(
+                config.llm.reasoning_effort.as_deref().is_none_or(|effort| {
+                    matches!(
+                        effort,
+                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    )
+                }),
+                "llm.reasoning_effort must be none, minimal, low, medium, high, xhigh or max"
+            );
+            ensure!(
+                config.llm.reasoning_effort.is_some()
+                    || !config
+                        .llm
+                        .args
+                        .iter()
+                        .chain(config.llm.probe_args.iter().flatten())
+                        .any(|arg| arg.contains("{reasoning_effort}")),
+                "llm.reasoning_effort is required when arguments use {{reasoning_effort}}"
+            );
+            if matches!(config.llm.provider, LlmProvider::Auto | LlmProvider::Custom) {
+                ensure!(
+                    config.llm.reasoning_effort.is_none()
+                        || config
+                            .llm
+                            .args
+                            .iter()
+                            .any(|arg| arg.contains("{reasoning_effort}")),
+                    "custom CLI requires a {{reasoning_effort}} argument when llm.reasoning_effort is set"
+                );
+            }
             config.llm.program = resolve_command(&root, &config.llm.program);
         }
         config.review_rules = config.review_rules.map(|path| resolve(&root, &path));
@@ -435,17 +567,34 @@ impl Config {
     }
 
     pub fn select_asr_roles(&self, selection: Option<&[String]>) -> Result<Vec<String>> {
-        let Some(selection) = selection else {
-            return Ok(self.asr_roles());
+        let roles = match selection {
+            Some(selection) => validate_asr_roles(selection)?,
+            None => self.asr_roles(),
         };
-        let roles = validate_asr_roles(selection)?;
         for role in &roles {
             ensure!(
                 self.asr.contains_key(role),
                 "ASR role {role:?} is not configured"
             );
         }
+        if let Some(alignment) = &self.alignment {
+            for role in &alignment.capture_tdt_roles {
+                ensure!(
+                    roles.contains(role),
+                    "alignment capture role {role:?} is not selected"
+                );
+            }
+        }
         Ok(roles)
+    }
+
+    pub fn diarization_engine(&self) -> Result<&str> {
+        let engine = self.diarization.engine.as_deref().unwrap_or("pyannote");
+        ensure!(
+            matches!(engine, "pyannote" | "nemotron"),
+            "diarization.engine must be pyannote or nemotron"
+        );
+        Ok(engine)
     }
 
     pub fn asr_engine(&self, role: &str) -> Result<&str> {
@@ -495,7 +644,17 @@ fn resolve_command(root: &Path, path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Llm, LlmProvider, legacy_asr_engine, validate_asr_roles};
+    #[test]
+    fn diarization_engines_preserve_legacy_and_validate_explicit_choices() {
+        let mut config: super::Config =
+            toml::from_str(include_str!("../shum.example.toml")).unwrap();
+        assert_eq!(config.diarization_engine().unwrap(), "pyannote");
+        config.diarization.engine = Some("nemotron".into());
+        assert_eq!(config.diarization_engine().unwrap(), "nemotron");
+        config.diarization.engine = Some("unsupported".into());
+        assert!(config.diarization_engine().is_err());
+    }
+    use super::{Alignment, Config, Llm, LlmProvider, legacy_asr_engine, validate_asr_roles};
 
     fn load_value(value: &toml::Value) -> anyhow::Result<Config> {
         let root = tempfile::tempdir().unwrap();
@@ -506,6 +665,135 @@ mod tests {
 
     fn example_value() -> toml::Value {
         toml::from_str(include_str!("../shum.example.toml")).unwrap()
+    }
+
+    #[test]
+    fn alignment_is_explicit_and_capture_roles_are_selected_capabilities() {
+        let mut config: Config = toml::from_str(include_str!("../shum.example.toml")).unwrap();
+        assert!(config.alignment.is_none());
+        assert!(
+            serde_json::to_value(&config)
+                .unwrap()
+                .get("alignment")
+                .is_none()
+        );
+        let alignment: Alignment = serde_json::from_value(serde_json::json!({
+            "program":"python3", "package_root":"adapters", "resources":"resources.json"
+        }))
+        .unwrap();
+        assert!(alignment.capture_tdt_roles.is_empty());
+        config.alignment = Some(alignment);
+        let roles = config.asr_roles();
+        assert!(config.select_asr_roles(Some(&roles[..1])).is_ok());
+        config
+            .alignment
+            .as_mut()
+            .unwrap()
+            .capture_tdt_roles
+            .push(roles[0].clone());
+        assert!(config.select_asr_roles(Some(&roles[..1])).is_ok());
+        if roles.len() > 1 {
+            assert!(config.select_asr_roles(Some(&roles[1..])).is_err());
+        }
+        config
+            .alignment
+            .as_mut()
+            .unwrap()
+            .capture_tdt_roles
+            .push("not-configured".into());
+        assert!(config.select_asr_roles(None).is_err());
+    }
+
+    #[test]
+    fn alignment_paths_resolve_and_capture_roles_are_known_and_unique() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("alignment")).unwrap();
+        for name in ["__init__.py", "worker.py", "core.py", "backends.py"] {
+            std::fs::write(root.path().join("alignment").join(name), "pass").unwrap();
+        }
+        let resource = serde_json::json!({"sha256":"a".repeat(64)});
+        std::fs::write(root.path().join("resources.json"), serde_json::to_vec(
+            &serde_json::json!({"schema_version":1,"mms":resource,"vad":resource,"whisper":resource,
+                "score_boundary":-4.0,"calibration":{"provenance":"test"},
+                "language_codes":{"de":"deu"},"runtime_packages":{}})
+        ).unwrap()).unwrap();
+        let path = root.path().join("config.toml");
+        let mut value = example_value();
+        value.as_table_mut().unwrap().insert(
+            "alignment".into(),
+            toml::Value::try_from(Alignment {
+                program: "bin/python".into(),
+                package_root: ".".into(),
+                resources: "resources.json".into(),
+                capture_tdt_roles: vec!["primeline".into()],
+            })
+            .unwrap(),
+        );
+        std::fs::write(&path, toml::to_string(&value).unwrap()).unwrap();
+        let config = Config::load(&path).unwrap();
+        let alignment = config.alignment.unwrap();
+        assert_eq!(alignment.program, root.path().join("bin/python"));
+        assert_eq!(alignment.resources, root.path().join("resources.json"));
+        assert_eq!(alignment.package_root, root.path().join("."));
+        for roles in [vec!["unknown"], vec!["primeline", "primeline"]] {
+            value["alignment"]["capture_tdt_roles"] = toml::Value::try_from(roles).unwrap();
+            std::fs::write(&path, toml::to_string(&value).unwrap()).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_is_optional_validated_and_part_of_explicit_settings() {
+        let old: Llm = serde_json::from_value(serde_json::json!({
+            "enabled": true, "provider": "copilot", "program": "copilot"
+        }))
+        .unwrap();
+        assert!(old.reasoning_effort.is_none());
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("reasoning_effort")
+                .is_none()
+        );
+        let mut value = example_value();
+        value["llm"]["enabled"] = true.into();
+        value["llm"]["provider"] = "copilot".into();
+        value["llm"]
+            .as_table_mut()
+            .unwrap()
+            .insert("reasoning_effort".into(), "medium".into());
+        assert_eq!(
+            load_value(&value).unwrap().llm.reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        value["llm"]["reasoning_effort"] = "invented-effort".into();
+        assert!(
+            load_value(&value)
+                .unwrap_err()
+                .to_string()
+                .contains("llm.reasoning_effort")
+        );
+        value["llm"]["reasoning_effort"] = "low".into();
+        value["llm"]["provider"] = "custom".into();
+        assert!(
+            load_value(&value)
+                .unwrap_err()
+                .to_string()
+                .contains("custom CLI")
+        );
+        value["llm"]["args"] =
+            toml::Value::Array(vec!["--effort".into(), "{reasoning_effort}".into()]);
+        assert!(load_value(&value).is_ok());
+        value["llm"]
+            .as_table_mut()
+            .unwrap()
+            .remove("reasoning_effort");
+        assert!(
+            load_value(&value)
+                .unwrap_err()
+                .to_string()
+                .contains("is required")
+        );
     }
 
     #[test]

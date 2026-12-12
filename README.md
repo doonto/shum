@@ -1,20 +1,26 @@
 # shum
 
-CPU-only CLI for long German, Swiss German and occasional Russian MP3 recordings. The Rust program splits the entire recording into overlapping audio windows without dropping quiet sections, runs the configured local ASR models (concurrently when RAM allows), assigns speakers with local pyannote, and asks an authenticated LLM CLI to compare the resulting texts. The final German text uses Standard German; Russian stays Russian. Unrecoverable speech is marked `[пропуск]`. The selected models' raw hypotheses remain in the JSON output.
+CPU-only CLI for long German, Swiss German and occasional Russian MP3 recordings.
+Depending on the processing layout, it sends the recording to local ASR as a
+whole or in bounded windows, runs configured local diarization and uses an LLM
+CLI to review the resulting text. German is rendered in Standard German; Russian
+stays Russian. The output retains source links and uncertainty information.
 
-**Status:** early implementation. The Rust unit tests and adapter mock tests do not establish accuracy or 1–2-hour throughput. Run a short representative recording before relying on output. An LLM that only reads ASR text cannot prove that nothing was missed in audio; inspect intervals marked as gaps.
+**Status:** early implementation. The Rust unit tests and adapter mock tests do not establish accuracy or 1–2-hour throughput. Run a short representative recording before relying on output. An LLM that only reads ASR text cannot prove that nothing was missed in audio; check uncertain passages against the recording.
 
 See the [Russian usage guide](docs/USAGE.ru.md) for installation, complete
 workflow, stage-only execution and recovery. The [agent API and headless
 frontend](docs/API.md) provide versioned JSON-lines and authenticated
 loopback HTTP transports; they do not require a GUI or interactive TTY.
+The [research summary](docs/RESEARCH.md) records tested approaches and their
+limits.
 
 ## Install on Ubuntu
 
 1. Install `ffmpeg`, Rust (`cargo`) and `uv` through their normal package channels.
 2. Run `bash scripts/install.sh` from the checkout. It builds the release program, then starts onboarding. Plain `cargo build` only builds: it never prompts or changes your home directory.
 3. Choose the local installation directory, then the locations for binaries, settings, projects and models. The suggested layout keeps them together, but they can be separate. An existing directory with `projects/` and `models/` can be adopted without overwriting its data. The interactive wizard registers `shum` in a directory already on `PATH` when possible (usually `~/.local/bin`, or `~/bin` if it is already on `PATH`). If needed, it asks before changing your Bash or Zsh startup files.
-4. Configure the isolated adapter environments and model snapshots. Downloads may take several gigabytes and require confirmation. For pyannote, accept the conditions at [speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) and authenticate `hf`. See [ASR installation](adapters/asr/README.md) and [diarization installation](adapters/diarization/README.md).
+4. Configure the isolated adapter environments and model snapshots. Downloads may take several gigabytes and require confirmation. If using pyannote, accept the conditions at [speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) and authenticate `hf`. See [ASR installation](adapters/asr/README.md) and [diarization installation](adapters/diarization/README.md).
 5. Choose Codex CLI, GitHub Copilot CLI or a custom LLM CLI, or skip this step. Shum checks the selected tool, not just `gh auth status`. Authentication remains managed by that CLI: Shum does not copy its tokens.
 
 Use `shum` for subsequent commands after registration. The checkout is source code, not the installation: runtime adapters, environments, model snapshots, personal settings and projects belong in the chosen locations. A first launch without settings starts onboarding in a terminal; a non-interactive launch gives explicit setup instructions instead of waiting for input. The current shell cannot inherit a `PATH` change made by its child; follow the printed `export PATH=...` instruction for this terminal or open a new one. Changing directories never makes a command available by name: `./shum` runs a file in the current directory, while `shum` searches `PATH`.
@@ -56,6 +62,11 @@ projects and Python environments. Custom adapters remain custom; managed
 adapters are updated to the new runtime. This non-interactive command does not
 download models or dependencies or change shell files.
 
+Older bundled adapters are recognized by verifying their runtime directory's
+content fingerprint, not by comparing them with the new adapter source.
+Locally modified or unrecognized older runtimes remain unchanged; their
+adapter paths are preserved rather than overwritten.
+
 Do not update by copying only a newly built executable: each binary expects
 its matching runtime version, and startup rejects missing or damaged files.
 Do not reinstall while a transcription or other Shum task is running.
@@ -83,15 +94,37 @@ shum project rerun my-recording --step asr:flix
 shum project rerun my-recording --step diarization
 shum project rerun my-recording --step export
 shum project run my-recording --step asr:flix
-shum project run new-recording --step chunks --input recording.mp3
+shum project run new-recording --step audio --input recording.mp3
 ```
 
-`resume` continues missing work using valid checkpoints. `rerun` starts a new attempt of the selected stage and makes its downstream results stale. Supported stages are audio preparation, chunks, each ASR role, diarization, review flags, LLM review and export. Rerunning Flix does not repeat primeLine or Qwen; rerunning diarization does not repeat ASR; changing the LLM does not invalidate audio or ASR. An export rerun uses existing review results without calling an LLM.
+Completed workflows compact automatically by default. Their source audio, final
+exports, small read-only state and verified `diagnostics.tar.gz` remain; decoded
+WAVs, clips and acoustic intermediates are removed. `resume` on a complete
+compacted project verifies and returns its retained exports without ASR/LLM
+calls. An incomplete conversation review or explicit review rerun can restore
+archived checkpoints and reuse ASR/diarization when the required original audio
+and checkpoints are available; recovery can send new provider requests. Other stage reruns and controls require a new
+project. To retain editable checkpoints after completion, set
+`[storage] keep_working_data = true` **before completion**. See the
+[recovery conditions](docs/USAGE.ru.md#полная-расшифровка-и-сохранение-проекта).
+
+```sh
+shum project compact PROJECT  # explicit cleanup of a completed working project
+```
+
+Compaction preserves original filenames and exact raw ASR/paid review bytes in
+the compressed diagnostic package. The original MP3 is retained through a hard
+link (copied only across filesystems). For old projects whose MP3 is unavailable,
+the remaining PCM16 WAV is preserved as verified lossless FLAC, not a fabricated
+MP3. Unknown user files are left in place. An interrupted cleanup can be resumed
+with the same compact command; incomplete projects are never finalized.
+
+`resume` continues missing work using valid checkpoints. `rerun` starts a new attempt of the selected stage and makes its downstream results stale. Stages include audio preparation, each ASR role, diarization, optional alignment and utterances, review flags, LLM review and export. Bounded/legacy layouts also have chunks; whole-file layouts do not. Rerunning Flix does not repeat primeLine or Qwen; rerunning diarization does not repeat ASR; changing the LLM does not invalidate audio or ASR. An export rerun uses existing review results without calling an LLM.
 
 `project run --step` runs only that stage and its missing prerequisites,
 not its descendants. A new project requires `--input`; an existing
 project can use its original recording or rebind identical content.
-For example, `--step asr:flix` prepares audio/chunks if needed, runs Flix
+For example, `--step asr:flix` prepares audio and, in bounded layouts, chunks if needed, runs Flix
 only, then stops before diarization or review. `--step diarization`
 requires audio only, not ASR. Exit 0 for a selected stage means its
 checkpoints are ready, not that a final transcript exists. Local
@@ -99,11 +132,11 @@ stage-only execution does not run LLM readiness probes.
 
 If the original recording was moved, `resume --input` rebinds its path only after verifying the original input hash. It cannot replace the recording with different audio in the same project.
 
-Previous attempts are retained for inspection, but a stale transcript is not presented as the current result. Review failure leaves completed review batches available for `resume`; use `rerun --step review` when you intentionally want a fresh review. Project state records waiting and failed stages explicitly, and concurrent writers to the same project are rejected.
+Previous attempts are retained for inspection, but a stale transcript is not presented as the current result. Review failure leaves accepted responses available for `resume`; use `rerun --step review` when you intentionally want a fresh review. Project state records waiting and failed stages explicitly, and concurrent writers to the same project are rejected.
 
 Workflow commands exit with `0` for a complete transcript, `2` when local results are saved but LLM review is pending, and `1` on an error. Inspect `project status` for the persistent per-stage state; a pending review is not a completed transcript.
 
-The scheduler reads available RAM and cgroup v2 limits before each batch. It selects up to `max_asr_workers` ASR processes using the configurable `[resources]` reserve and per-active-ID peak estimates in the private `config.toml`; these are **estimates, not memory limits or guarantees**. Historical estimates for inactive IDs may remain in the map. Optional `max_parallel_asr_models` caps distinct models active at once; `sequential_asr_roles` serializes distinct models without limiting replicas within one ID. Defaults (6000/10500/13500 MiB for primeLine/Flix/Qwen, plus 4096 MiB reserved) come from short CPU runs on one machine. By default one process handles each role. To use multiple independent processes of the same model in a normal job, set `[resources.asr_worker_counts]` (for example `flix = 3`) **and** a measured per-process RAM estimate in `[resources.asr_worker_peak_mib]` (for example `flix = 2600`); the total is capped by `max_asr_workers`. The scheduler assigns disjoint windows to those processes, falls back to one when the requested replicas do not fit RAM, and retains completed windows if interrupted. This is opt-in: the faster Flix CT2 decode has not passed audio-grounded quality review. When even one estimated peak exceeds available RAM, it tries that process with a warning; Linux swap is a last resort and OOM remains possible. Use `--sequential-asr` to force at most one ASR process irrespective of the estimates. The selected hypotheses, even if only one model was selected, appear in the final transcript; single-source accuracy remains unverified.
+The scheduler reads available RAM and cgroup v2 limits before each batch. It selects up to `max_asr_workers` ASR processes using the configurable `[resources]` reserve and per-active-ID peak estimates in the private `config.toml`; these are **estimates, not memory limits or guarantees**. Historical estimates for inactive IDs may remain in the map. Optional `max_parallel_asr_models` caps distinct models at once; `sequential_asr_roles` serializes distinct models without limiting replicas within one ID. Defaults (6000/10500/13500 MiB for primeLine/Flix/Qwen, plus 4096 MiB reserved) come from short CPU runs on one machine. By default one process handles each role. To use multiple independent processes of the same model in a normal job, set `[resources.asr_worker_counts]` (for example `flix = 3`) **and** a measured per-process RAM estimate in `[resources.asr_worker_peak_mib]` (for example `flix = 2600`); the total is capped by `max_asr_workers`. The scheduler assigns disjoint windows to those processes, falls back to one when the requested replicas do not fit RAM, and retains completed windows if interrupted. This is opt-in: the faster Flix CT2 decode has not passed audio-grounded quality review. When even one estimated peak exceeds available RAM, it tries that process with a warning; Linux swap is a last resort and OOM remains possible. Use `--sequential-asr` to force at most one ASR process irrespective of the estimates. Selected hypotheses are inputs to review; the final text can differ, and single-source accuracy remains unverified.
 
 To opt in to verified Accelerate CPU/disk offload, set `resources.offload_dir` to a private directory outside model snapshots (for example an absolute path to `~/shum/projects/.asr-offload`). Shum creates it with mode 0700 if missing and requires at least `offload_min_free_mib` free disk space before starting an offloaded worker; the default is 8192 MiB. Once the scheduler has reduced a batch to one worker and that worker's standard RAM estimate exceeds the available budget, it starts Flix or Qwen in offload mode. After a confirmed OOM it also retries either of those workers with offload, if configured. The `resources.offload_roles` list identifies compatible adapters; remove `flix` when selecting an alternative Flix engine without Accelerate support. primeLine and pyannote do **not** support this mode; their processes rely on serial execution and available RAM/swap. Offload estimates (`resources.offload_estimated_peak_mib`, default 6500/7000 MiB) derive from short trials, **not** safe maximum RSS. Flix and Qwen used about 5.0/5.2 GiB peak RSS on one 28-second clip, versus roughly 9.0/11.9 GiB without offload; they ran about 1.8/4.9 times slower. The cache is kept outside pinned model directories, and each newly generated hypothesis records its mode and model revision. A missing or full offload volume fails explicitly without publishing an incomplete window. See [adapter measurements](adapters/asr/README.md).
 
@@ -111,7 +144,7 @@ On Ubuntu, set `resources.supervise_asr_with_systemd = true` to run each ASR ada
 
 For automatic recovery if **the CLI itself** is killed, run the CLI under a separately configured `systemd --user` service with `Restart=on-failure` and bounded `StartLimitBurst`. Point it at the **same** input, config and output directory so it can resume completed windows. Do not automatically restart jobs left in `waiting-resources.json` without freeing RAM or adjusting the configuration. Windows service integration is not implemented.
 
-The output directory retains decoded audio, clips, adapter responses, stderr, reviews, resource decisions in `resource-events.jsonl` and a manifest so interrupted jobs can resume. The resource log records worker mode, duration and, where systemd exposes it, peak cgroup memory use (`null` if unavailable). It is not a guaranteed peak-RSS profile. `review-flags.json` records windows where an ASR output repeats extensively or where only one model detects text and diarization detects no overlapping turn. These are **advisory**, not a VAD or a reason to delete speech: the original hypotheses remain intact, and flagged jobs get `needs_audio_review`. Final filenames use the original audio stem: `recording.mp3` produces `recording.txt` for reading and `recording.json` (schema version 1) containing timestamps, speaker IDs, language, gap flags, each original ASR hypothesis, input SHA-256 and the model revisions. Do not publish the job directory: it contains sensitive audio and text.
+While a project is unfinished, its output directory retains decoded audio, adapter responses, stderr, reviews, resource decisions in `resource-events.jsonl` and a manifest so it can resume. Bounded layouts also retain clips. The resource log records worker mode, duration and, where systemd exposes it, peak cgroup memory use (`null` if unavailable); it is not a guaranteed peak-RSS profile. `review-flags.json` records advisory suspicious windows, not silence or permission to delete speech. Successful default finalization moves diagnostic inputs into a verified compressed package and removes redundant working data. Final filenames use the original audio stem: `recording.mp3` produces `recording.txt` and versioned `recording.json` with timestamps, speakers, source-linked text, uncertainty and provenance. Do not publish the project directory: it contains private audio and text.
 
 The source stem is stored in workflow state and survives moving/renaming the
 input with `--input`. Files normally live in the project root; names
@@ -121,7 +154,7 @@ workflow/status responses expose both paths in `exports`. Resuming an old
 project archives its generic `transcript.*` files and rebuilds only export
 when upstream checkpoints are valid.
 
-To measure the strict per-model speed target without an LLM call, run `cargo run --release -- benchmark-asr recording.mp3 --role flix --output bench-flix`. Repeat with a **new output directory** for `primeline` and `qwen`; for the speaker model run `cargo run --release -- benchmark-diarization recording.mp3 --output bench-dia`. These names resolve under the selected `projects/` folder. For an alternate ASR engine supply both `--program /absolute/path/to/python` and `--script /absolute/path/to/worker.py`. Both benchmarks accept `--threads N` and repeatable `--adapter-arg=VALUE` to override adapter settings for that benchmark only; `benchmark-asr` also accepts `--in-flight N` for an indexed concurrent adapter. For example, to investigate pyannote batch sizes: `benchmark-diarization recording.mp3 --output bench-dia-batched --adapter-arg=--segmentation-batch-size --adapter-arg=16 --adapter-arg=--embedding-batch-size --adapter-arg=32 --adapter-arg=--profile`. `--workers N` runs up to four independent processes of the **same** ASR model on disjoint windows; for multiple workers you must provide a measured `--worker-peak-mib N`. The ASR benchmark rejects the run when `workers × peak + reserve` exceeds available RAM; estimates cannot guarantee safety. To opt in to a successful and quality-checked benchmark's process count in `transcribe`, set the matching `[resources.asr_worker_counts]` and `[resources.asr_worker_peak_mib]` values. The input must be at least 30 minutes long. Shum decodes and prepares the first 1800 seconds, then times model loading plus all 67 overlapping ASR windows (or one diarization pass). `benchmark.json` records elapsed seconds, real-time factor, threads, process count and requests in flight (ASR), adapter hash, pinned revision and `under_ten_minutes`; the command exits non-zero when elapsed time is **600 seconds or more**, or if the model fails. Preparation is outside model timing; a full job also includes review. Resource events record every completed ASR window's duration and audio length without writing speech into the log. Use `--offload` only to measure the explicitly configured disk mode; results from an incomplete or reused benchmark directory do not count.
+To run the historical per-model benchmark without an LLM call, run `cargo run --release -- benchmark-asr recording.mp3 --role flix --output bench-flix`. Repeat with a **new output directory** for `primeline` and `qwen`; for the speaker model run `cargo run --release -- benchmark-diarization recording.mp3 --output bench-dia`. These names resolve under the selected `projects/` folder. For an alternate ASR engine supply both `--program /absolute/path/to/python` and `--script /absolute/path/to/worker.py`. Both benchmarks accept `--threads N` and repeatable `--adapter-arg=VALUE` to override adapter settings for that benchmark only; `benchmark-asr` also accepts `--in-flight N` for an indexed concurrent adapter. For example, to investigate pyannote batch sizes: `benchmark-diarization recording.mp3 --output bench-dia-batched --adapter-arg=--segmentation-batch-size --adapter-arg=16 --adapter-arg=--embedding-batch-size --adapter-arg=32 --adapter-arg=--profile`. `--workers N` runs up to four independent processes of the **same** ASR model on disjoint windows; for multiple workers you must provide a measured `--worker-peak-mib N`. The ASR benchmark rejects the run when `workers × peak + reserve` exceeds available RAM; estimates cannot guarantee safety. To opt in to a successful and quality-checked benchmark's process count in `transcribe`, set the matching `[resources.asr_worker_counts]` and `[resources.asr_worker_peak_mib]` values. The input must be at least 30 minutes long. Shum decodes and prepares the first 1800 seconds, then times model loading plus all 67 overlapping ASR windows (or one diarization pass). `benchmark.json` records elapsed seconds, real-time factor, threads, process count and requests in flight (ASR), adapter hash, pinned revision and `under_ten_minutes`; the command exits non-zero when elapsed time is **600 seconds or more**, or if the model fails. This built-in benchmark threshold is historical, not a workflow acceptance criterion. Preparation is outside model timing; a full job also includes review. Resource events record every completed ASR window's duration and audio length without writing speech into the log. Use `--offload` only to measure the explicitly configured disk mode; results from an incomplete or reused benchmark directory do not count.
 
 ### CPU engine comparison on one recording
 
@@ -175,8 +208,8 @@ stopped during loading at 17.5 seconds, with zero results, when new system
 swap-out coincided with memory PSI full avg10 of 1.2%. These stops do not
 prove causal attribution to the workers.
 
-The ONNX worker remains a standalone experiment with fixed graph paths,
-not a production adapter. Raw Rust reports label its role as `nemo`;
+At the time of this comparison, the ONNX worker was a standalone experiment
+with fixed graph paths, not a production adapter. Raw Rust reports label its role as `nemo`;
 the actual runtime here was ONNX Runtime 1.30.0 CPU, not NeMo. The six
 empty windows were 0, 32, 40, 42, 44 and 45. Reproducibility and a speed
 pass do not establish correctness; audio-grounded quality review remains
@@ -318,6 +351,9 @@ preliminary heuristics, not calibrated accuracy scores. Set
 The agent API exposes `project.check_quality` and paginated
 `project.quality_report`; the existing headless transport forwards both.
 Old ASR, review and export checkpoints remain valid when diagnostics are added.
+After compaction, read the saved report through `project.quality_report`; explicit
+`check-quality` cannot rescan removed working artifacts. Enable working-data
+retention before completion when later rescans or stage reruns are required.
 
 ### Opt-in deployment of the speed-qualified ASR profile
 
@@ -466,15 +502,14 @@ A profiling probe attributed encoder and decoder execution to the
 OpenVINO provider, not the CPU provider. The previous NeMo benchmark
 finished in 124.6 seconds using the same windows but a different
 benchmark harness and machine conditions; these times should not be
-interpreted as a controlled throughput guarantee. All eight new runs
-met the strict `<600 s` per-model target.
+interpreted as a controlled throughput guarantee. All eight runs met the historical `<600 s` per-model benchmark gate.
 Across the three ONNX repeats, OpenVINO took 104.7–129.5 s (mean 119.8 s);
 the CPU provider took 128.9–146.3 s (mean 139.9 s). OpenVINO was faster
 in each of the three paired rounds, but used about 2.4 GiB more sampled
 peak RSS: roughly 5.5 GiB versus 3.0 GiB. The extra memory matters when
 other local ASR models must run concurrently, whereas both primeLine
 backends have ample headroom under the per-model time limit. For future
-primeLine integration, **ONNX Runtime CPU FP32 is the selected candidate**:
+primeLine integration at that time, **ONNX Runtime CPU FP32 was the selected candidate**:
 its roughly 2.4 GiB lower sampled RSS leaves more room for the other
 ASR models, and its slowest measured run still finished in 146.3 s.
 This is a resource/throughput decision, not a claim that its two
@@ -498,8 +533,9 @@ These judgments measure textual plausibility, **not WER or verified
 completeness**. The experimental ONNX workers returned one
 window-level segment each; their TDT decoder does produce token
 timestamps, but segment-level alignment and integration into the
-normal Shum adapter have not been validated. The active primeLine
-configuration remains NeMo.
+normal Shum adapter had not yet been validated. The active primeLine
+configuration at the time remained NeMo; later whole-file ONNX work is
+described in the [primeLine guide](adapters/asr/primeline_onnx_README.md).
 
 ### Same-checkpoint Flix CPU precision trials
 

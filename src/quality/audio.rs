@@ -152,90 +152,6 @@ fn dbfs(value: f64) -> Option<f64> {
     (value > 0.0).then(|| 20.0 * value.log10())
 }
 
-struct Pcm {
-    sample_rate: u32,
-    channel_count: u16,
-    data_start: u64,
-    data_bytes: u64,
-}
-
-fn read_pcm(reader: &mut BufReader<File>) -> Result<Pcm> {
-    let file_len = reader.get_ref().metadata()?.len();
-    ensure!(file_len >= 12, "truncated RIFF header");
-    let mut header = [0_u8; 12];
-    reader.read_exact(&mut header)?;
-    ensure!(
-        &header[..4] == b"RIFF" && &header[8..] == b"WAVE",
-        "expected RIFF WAVE"
-    );
-    let riff_end = u32::from_le_bytes(header[4..8].try_into()?) as u64 + 8;
-    ensure!(
-        riff_end == file_len,
-        "RIFF length does not match file length"
-    );
-
-    let mut offset = 12_u64;
-    let mut format = None;
-    let mut data = None;
-    while offset < riff_end {
-        ensure!(riff_end - offset >= 8, "truncated WAV chunk header");
-        reader.seek(SeekFrom::Start(offset))?;
-        let mut chunk = [0_u8; 8];
-        reader.read_exact(&mut chunk)?;
-        let size = u32::from_le_bytes(chunk[4..8].try_into()?) as u64;
-        let start = offset + 8;
-        let end = start + size;
-        ensure!(end <= riff_end, "truncated WAV chunk");
-        match &chunk[..4] {
-            b"fmt " => {
-                ensure!(format.is_none(), "duplicate WAV fmt chunk");
-                ensure!(size >= 16, "truncated WAV fmt chunk");
-                let mut fmt = [0_u8; 16];
-                reader.read_exact(&mut fmt)?;
-                let encoding = u16::from_le_bytes(fmt[0..2].try_into()?);
-                let channels = u16::from_le_bytes(fmt[2..4].try_into()?);
-                let rate = u32::from_le_bytes(fmt[4..8].try_into()?);
-                let byte_rate = u32::from_le_bytes(fmt[8..12].try_into()?);
-                let block_align = u16::from_le_bytes(fmt[12..14].try_into()?);
-                let bits = u16::from_le_bytes(fmt[14..16].try_into()?);
-                ensure!(encoding == 1 && bits == 16, "only PCM16 WAV is supported");
-                ensure!(
-                    (1..=8).contains(&channels),
-                    "WAV channel count must be in [1, 8]"
-                );
-                ensure!(rate > 0 && rate <= 384_000, "invalid WAV sample rate");
-                ensure!(
-                    block_align == channels * 2 && byte_rate == rate * u32::from(block_align),
-                    "invalid WAV block alignment or byte rate"
-                );
-                format = Some((rate, channels, u64::from(block_align)));
-            }
-            b"data" => {
-                ensure!(data.is_none(), "duplicate WAV data chunk");
-                data = Some((start, size));
-            }
-            _ => {}
-        }
-        offset = end + (size & 1);
-        ensure!(offset <= riff_end, "missing WAV chunk padding");
-        if size & 1 != 0 {
-            reader.seek(SeekFrom::Start(end))?;
-            let mut padding = [0];
-            reader.read_exact(&mut padding)?;
-            ensure!(padding[0] == 0, "invalid WAV chunk padding");
-        }
-    }
-    let (sample_rate, channel_count, block_align) = format.context("missing WAV fmt chunk")?;
-    let (data_start, data_bytes) = data.context("missing WAV data chunk")?;
-    ensure!(data_bytes % block_align == 0, "partial PCM sample frame");
-    Ok(Pcm {
-        sample_rate,
-        channel_count,
-        data_start,
-        data_bytes,
-    })
-}
-
 fn requested_frame(seconds: f64, sample_rate: u32) -> u64 {
     let position = seconds * f64::from(sample_rate);
     let nearest = position.round();
@@ -261,7 +177,8 @@ pub fn analyze(wav: &Path, chunks: &[Interval], settings: &Settings) -> Result<R
     }
     let file = File::open(wav).with_context(|| format!("cannot open WAV {}", wav.display()))?;
     let mut reader = BufReader::new(file);
-    let pcm = read_pcm(&mut reader).with_context(|| format!("invalid WAV {}", wav.display()))?;
+    let pcm = crate::audio::read_pcm(&mut reader)
+        .with_context(|| format!("invalid WAV {}", wav.display()))?;
     let channels = usize::from(pcm.channel_count);
     let total_frames = pcm.data_bytes / (channels as u64 * 2);
     let seconds_limit = (settings.max_scan_seconds * f64::from(pcm.sample_rate)).floor() as u64;

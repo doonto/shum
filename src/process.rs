@@ -67,6 +67,19 @@ impl TaskContext {
         Ok(())
     }
 
+    pub fn report_operation_metrics(
+        &self,
+        metrics: &std::collections::BTreeMap<String, crate::execution::OperationMetrics>,
+    ) -> Result<()> {
+        for row in metrics.values() {
+            row.validate()?;
+        }
+        self.report_operation(&format!(
+            "operation_metrics:{}",
+            serde_json::to_string(metrics)?
+        ))
+    }
+
     pub fn report_measurement(&self, phase: &str, completed: u64, total: u64) -> Result<()> {
         if let Some(callback) = &self.measurements {
             callback(phase, completed, total)?;
@@ -111,8 +124,13 @@ fn parse_measured_progress(line: &str) -> Result<Option<MeasuredProgress>> {
         "invalid adapter progress counters"
     );
     ensure!(
-        matches!(measurement.phase.as_str(), "embeddings" | "segmentation"),
-        "unsupported adapter progress phase"
+        !measurement.phase.is_empty()
+            && measurement.phase.len() <= 128
+            && measurement
+                .phase
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+        "invalid adapter progress phase"
     );
     Ok(Some(measurement))
 }
@@ -840,5 +858,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!((reordered.completed, reordered.total), (2, 7));
+        assert!(parse_measured_progress(
+            r#"{"event":"shum.progress","version":1,"phase":"acoustic_blocks","completed":2,"total":7}"#
+        ).unwrap().is_some());
+        assert!(parse_measured_progress(
+            r#"{"event":"shum.progress","version":1,"phase":"bad\nphase","completed":2,"total":7}"#
+        ).is_err());
     }
 }

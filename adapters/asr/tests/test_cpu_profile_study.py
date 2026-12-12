@@ -27,7 +27,9 @@ for line in sys.stdin:
  print(json.dumps(response),flush=True)
  if mode=='duplicate': print(json.dumps(response),flush=True)
 """)
-    monkeypatch.setattr(meter, "foreign_model_processes", lambda excluded: [])
+    monkeypatch.setattr(
+        meter, "foreign_model_processes", lambda excluded, roots=(): []
+    )
     monkeypatch.setattr(meter, "cpu_limits", lambda: {"effective_cpu_capacity": 24})
     monkeypatch.setattr(meter.BackgroundCPU, "initial", lambda self: 0.0)
     monkeypatch.setattr(meter.BackgroundCPU, "observe", lambda self, roots: 0.0)

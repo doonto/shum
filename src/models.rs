@@ -70,6 +70,12 @@ const MANIFEST_TMP_FILENAME: &str = ".shum-manifest.json.tmp";
 /// Network timeout applied to Hugging Face API lookups performed by [`check`].
 const HF_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub const NEMOTRON_REPO: &str = "nvidia/Nemotron-3-Diarization";
+pub const NEMOTRON_REVISION: &str = "f667ed73aee57d40cc39428eb768b4fd87a0a29e";
+pub const NEMOTRON_FILE: &str = "Nemotron-3-Diarization.q8_0.gguf";
+pub const NEMOTRON_SHA256: &str =
+    "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1";
+
 /// A pinned model: which role it fills, where it comes from, at which
 /// revision, and where it lives on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +204,7 @@ fn required_manifest(spec: &ModelSpec) -> anyhow::Result<Manifest> {
         );
     }
 
-    load_manifest(&spec.path).with_context(|| {
+    let manifest = load_manifest(&spec.path).with_context(|| {
         format!(
             "local model for role '{}' ({}) is missing at {} — run `shum models update --role {}` first",
             spec.role,
@@ -206,7 +212,17 @@ fn required_manifest(spec: &ModelSpec) -> anyhow::Result<Manifest> {
             spec.path.display(),
             spec.role
         )
-    })
+    })?;
+    if spec.repo == NEMOTRON_REPO {
+        ensure!(
+            spec.revision == NEMOTRON_REVISION
+                && manifest.repo == NEMOTRON_REPO
+                && manifest.revision == NEMOTRON_REVISION
+                && manifest.files.get(NEMOTRON_FILE).map(String::as_str) == Some(NEMOTRON_SHA256),
+            "unsupported Nemotron model manifest; expected pinned V3 Q8_0 profile"
+        );
+    }
+    Ok(manifest)
 }
 
 pub fn verify_local(spec: &ModelSpec) -> anyhow::Result<()> {
@@ -396,6 +412,12 @@ fn materialize_revision<D>(
 where
     D: FnOnce(&str, &Path) -> anyhow::Result<()>,
 {
+    if spec.repo == NEMOTRON_REPO {
+        ensure!(
+            revision == NEMOTRON_REVISION,
+            "unsupported Nemotron revision; install the tested pinned V3 Q8_0 profile"
+        );
+    }
     let target = base_dir_for(spec).join(revision);
 
     if target.exists() {
@@ -442,6 +464,13 @@ where
     let outcome = download(revision, &staging).and_then(|()| {
         let files = compute_dir_hashes(&staging)
             .context("failed to hash downloaded model files for the integrity manifest")?;
+        if spec.repo == NEMOTRON_REPO {
+            ensure!(
+                revision == NEMOTRON_REVISION
+                    && files.get(NEMOTRON_FILE).map(String::as_str) == Some(NEMOTRON_SHA256),
+                "Nemotron requires the tested V3 Q8_0 revision and SHA256; use install-pinned"
+            );
+        }
         if files.is_empty() {
             bail!(
                 "Hugging Face model {}/{} downloaded no files",
@@ -483,9 +512,16 @@ where
 /// `staging`. Split out from [`materialize_revision`] so the latter can be
 /// unit-tested with a fake `download` closure instead.
 fn run_hf_download(repo: &str, revision: &str, staging: &Path) -> anyhow::Result<()> {
-    let status = Command::new("hf")
-        .arg("download")
-        .arg(repo)
+    let mut command = Command::new("hf");
+    command.arg("download").arg(repo);
+    if repo == NEMOTRON_REPO {
+        ensure!(
+            revision == NEMOTRON_REVISION,
+            "unsupported Nemotron revision; use the pinned tested revision"
+        );
+        command.args([NEMOTRON_FILE, "README.md", "config.json"]);
+    }
+    let status = command
         .arg("--revision")
         .arg(revision)
         .arg("--local-dir")
@@ -596,6 +632,49 @@ fn compute_file_sha256(path: &Path) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn nemotron_rejects_unqualified_revisions_before_any_download() {
+        let temp = TempDir::new("nemotron-unqualified");
+        let spec = ModelSpec {
+            role: "diarization".into(),
+            repo: NEMOTRON_REPO.into(),
+            revision: "old".into(),
+            path: temp.path().join("weights"),
+        };
+        let error = materialize_revision(&spec, "old", |_, _| {
+            panic!("unsupported revision must not start a download")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("unsupported Nemotron revision"));
+        assert!(!spec.path.exists());
+    }
+
+    #[test]
+    fn nemotron_manifest_requires_exact_gguf_hash() {
+        let temp = TempDir::new("nemotron-manifest");
+        let spec = ModelSpec {
+            role: "diarization".into(),
+            repo: NEMOTRON_REPO.into(),
+            revision: NEMOTRON_REVISION.into(),
+            path: temp.path().to_path_buf(),
+        };
+        save_manifest(
+            temp.path(),
+            &Manifest {
+                repo: NEMOTRON_REPO.into(),
+                revision: NEMOTRON_REVISION.into(),
+                files: BTreeMap::from([(NEMOTRON_FILE.into(), "wrong".into())]),
+            },
+        )
+        .unwrap();
+        assert!(
+            required_manifest(&spec)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported Nemotron model manifest")
+        );
+    }
 
     /// A directory under the OS temp dir, unique per test, removed on drop.
     struct TempDir(PathBuf);

@@ -2,7 +2,7 @@
 
 This experiment uses the public `gcoli/whisper-large-v3-turbo-swiss-german-mit`
 revision `540fb2e7a9135048963c5de9822579c96f8962e5`. The separate
-`/home/user/.cache/shum/turbo-onnx-source/<revision>/` directory holds the
+`$HOME/.cache/shum/turbo-onnx-source/<revision>/` directory holds the
 original Hugging Face FP16 checkpoint, tokenizer, model card (MIT license)
 and `.hf-api.json` from the pinned Hub revision. The already published CT2
 `model.bin` is **not** an export source. `turbo_onnx_export.py` checks sizes,
@@ -20,9 +20,9 @@ measurements.
 The successful **structure-only + streamed initializer** export is at:
 
 ```sh
-SOURCE=/home/user/.cache/shum/turbo-onnx-source/540fb2e7a9135048963c5de9822579c96f8962e5
-GRAPHS=/home/user/.cache/shum/turbo-onnx-graphs/540fb2e7a9135048963c5de9822579c96f8962e5/fp32-cached-stream-v1
-PY=/home/user/.cache/shum/turbo-onnx-runtime/bin/python
+SOURCE="$HOME/.cache/shum/turbo-onnx-source/540fb2e7a9135048963c5de9822579c96f8962e5"
+GRAPHS="$HOME/.cache/shum/turbo-onnx-graphs/540fb2e7a9135048963c5de9822579c96f8962e5/fp32-cached-stream-v1"
+PY="$HOME/.cache/shum/turbo-onnx-runtime/bin/python"
 ```
 
 [`turbo_onnx_stream_export.py`](../../scripts/turbo_onnx_stream_export.py)
@@ -54,13 +54,13 @@ GRAPHS=/absolute/new/unused/fp32-cached-stream
 "$PY" scripts/turbo_onnx_stream_export.py \
   --source "$SOURCE" --output "$GRAPHS" --report-dir "$REPORTS" --prepare
 systemd-run --user --scope --collect -p MemoryMax=24G -p MemorySwapMax=0 -p CPUQuota=1600% \
-  "$PY" /home/user/Code/shum/scripts/turbo_onnx_stream_export.py \
+  "$PY" scripts/turbo_onnx_stream_export.py \
   --source "$SOURCE" --output "$GRAPHS" --report-dir "$REPORTS" --stage encoder
 systemd-run --user --scope --collect -p MemoryMax=24G -p MemorySwapMax=0 -p CPUQuota=1600% \
-  "$PY" /home/user/Code/shum/scripts/turbo_onnx_stream_export.py \
+  "$PY" scripts/turbo_onnx_stream_export.py \
   --source "$SOURCE" --output "$GRAPHS" --report-dir "$REPORTS" --stage decoder
 systemd-run --user --scope --collect -p MemoryMax=24G -p MemorySwapMax=0 -p CPUQuota=1600% \
-  "$PY" /home/user/Code/shum/scripts/turbo_onnx_stream_export.py \
+  "$PY" scripts/turbo_onnx_stream_export.py \
   --source "$SOURCE" --output "$GRAPHS" --report-dir "$REPORTS" --stage decoder-past
 "$PY" scripts/turbo_onnx_stream_export.py \
   --source "$SOURCE" --output "$GRAPHS" --report-dir "$REPORTS" --finalize
@@ -107,7 +107,7 @@ nest a `systemd-run` wrapper inside the runner's owned process group.
 Start with one known-good frozen clip before any full corpus run:
 
 ```sh
-"$PY" /home/user/Code/shum/adapters/asr/turbo_onnx_worker.py \
+"$PY" adapters/asr/turbo_onnx_worker.py \
   --source "$SOURCE" --graphs "$GRAPHS" --threads 16
 ```
 
@@ -179,13 +179,14 @@ was the sole 4-gram-repetition fraction above 0.5 (0.557692);
 completed window 0 was empty. This is a measured full-run timeout,
 not an extrapolation from the pilot or a decoding-cap failure.
 
-For the current 600-second gate, reject **this FP32 native-fallback/VAD
-profile**: it did not finish 67/67. Two unchanged repeats cannot
+Under the historical 600-second benchmark gate, **this FP32 native-fallback/VAD
+profile** did not finish 67/67. Two unchanged repeats cannot
 repair the observed timeout. The CT2 INT8 beam-3 standard-fallback
 comparison did finish 67/67 in each of its three fresh runs
 (329.682, 344.623, and 362.082 seconds). Decoder INT8 quantization
 stopped at guarded preprocessing; no ONNX INT8 runtime was measured.
-This result does **not** reject every ONNX Runtime configuration.
+This result does **not** reject every ONNX Runtime configuration, and the
+historical time limit is not a current workflow acceptance criterion.
 
 ### Opt-in CT2-like timestamp/fallback/VAD decode
 
@@ -243,12 +244,11 @@ pilot windows; do not interpret the historical beam-only failures as
 this profile's result:
 
 ```sh
-/home/user/.cache/shum/turbo-onnx-runtime/bin/python \
-  /home/user/Code/shum/adapters/asr/turbo_onnx_worker.py \
-  --source /home/user/.cache/shum/turbo-onnx-source/540fb2e7a9135048963c5de9822579c96f8962e5 \
-  --graphs /home/user/.cache/shum/turbo-onnx-graphs/540fb2e7a9135048963c5de9822579c96f8962e5/fp32-cached-stream-v1 \
+"$PY" adapters/asr/turbo_onnx_worker.py \
+  --source "$SOURCE" \
+  --graphs "$GRAPHS" \
   --decode-profile ct2-fallback-vad \
-  --faster-whisper-site /home/user/Code/shum/adapters/asr/.venv-flix-fast/lib/python3.11/site-packages \
+  --faster-whisper-site "$PWD/adapters/asr/.venv-flix-fast/lib/python3.11/site-packages" \
   --threads 16
 ```
 
@@ -293,12 +293,12 @@ Each stage starts in its own 24 GiB zero-swap cgroup with at most
 stops and 900-second deadline. The source FP32 graphs are read-only.
 
 ```sh
-PY=/home/user/.cache/shum/turbo-onnx-runtime/bin/python
-SOURCE=/home/user/.cache/shum/turbo-onnx-source/540fb2e7a9135048963c5de9822579c96f8962e5
-GRAPHS=/home/user/.cache/shum/turbo-onnx-graphs/540fb2e7a9135048963c5de9822579c96f8962e5/fp32-cached-stream-v1
+PY="$HOME/.cache/shum/turbo-onnx-runtime/bin/python"
+SOURCE="$HOME/.cache/shum/turbo-onnx-source/540fb2e7a9135048963c5de9822579c96f8962e5"
+GRAPHS="$HOME/.cache/shum/turbo-onnx-graphs/540fb2e7a9135048963c5de9822579c96f8962e5/fp32-cached-stream-v1"
 MIXED=/absolute/fresh/private/mixed-decoder-int8-assessed
 REPORTS=/absolute/fresh/private/int8-stage-reports
-Q=/home/user/Code/shum/scripts/turbo_onnx_quantize.py
+Q=scripts/turbo_onnx_quantize.py
 "$PY" "$Q" --graphs "$GRAPHS" --output "$MIXED" --report-dir "$REPORTS" --prepare
 for STAGE in decoder-preprocess decoder-quantize decoder-past-preprocess decoder-past-quantize; do
   systemd-run --user --scope --collect -p MemoryMax=24G -p MemorySwapMax=0 \
@@ -318,7 +318,7 @@ repeat an unchanged failed stage. Only after successful finalization
 can the worker select the profile:
 
 ```sh
-"$PY" /home/user/Code/shum/adapters/asr/turbo_onnx_worker.py \
+"$PY" adapters/asr/turbo_onnx_worker.py \
   --source "$SOURCE" --graphs "$GRAPHS" --decoder-graphs "$MIXED" --threads 16
 ```
 

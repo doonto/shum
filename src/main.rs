@@ -2,15 +2,19 @@ mod api;
 mod audio;
 mod command;
 mod config;
+mod conversation_review;
 mod execution;
 mod llm;
 mod models;
 mod onboarding;
 mod pipeline;
 mod process;
+mod project_storage;
 mod quality;
 mod resources;
+pub mod speaker_attribution;
 mod terminal;
+pub mod utterance_pipeline;
 mod workflow;
 
 use std::fs;
@@ -38,6 +42,9 @@ struct Cli {
     /// Override configured ASR roles for this invocation (comma-separated).
     #[arg(long, global = true, value_delimiter = ',')]
     asr: Option<Vec<String>>,
+    /// Recording language for alignment; persisted per project, not a global default.
+    #[arg(long, global = true, value_enum)]
+    language: Option<config::RecordingLanguage>,
     #[arg(long)]
     onboarding: bool,
     #[arg(long, conflicts_with = "onboarding")]
@@ -84,8 +91,11 @@ enum Action {
         #[command(subcommand)]
         action: ModelAction,
     },
+    /// Transcribe recordings sequentially, each in its own project.
     Transcribe {
-        input: PathBuf,
+        #[arg(required = true, num_args = 1..)]
+        input: Vec<PathBuf>,
+        /// Project name/path; available only with one recording.
         #[arg(long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -166,6 +176,10 @@ enum ProjectAction {
         #[arg(long)]
         request: PathBuf,
     },
+    /// Compact a completed project, retaining audio, exports and verified diagnostics.
+    Compact {
+        project: PathBuf,
+    },
     /// Diagnose existing project artifacts offline, without ASR or LLM calls.
     CheckQuality {
         project: PathBuf,
@@ -224,6 +238,21 @@ fn main() {
 
 fn execute() -> Result<i32> {
     let cli = Cli::parse();
+    ensure!(
+        cli.language.is_none()
+            || matches!(
+                &cli.command,
+                Some(
+                    Action::Transcribe { .. }
+                        | Action::Project {
+                            action: ProjectAction::Run { .. }
+                                | ProjectAction::Resume { .. }
+                                | ProjectAction::Rerun { .. },
+                        }
+                )
+            ),
+        "--language applies to transcribe and project run/resume/rerun; API callers supply language in request params"
+    );
     if matches!(cli.command, Some(Action::Api)) {
         ensure!(
             !cli.onboarding && !cli.setup_llm && !cli.setup_models,
@@ -330,7 +359,7 @@ fn execute() -> Result<i32> {
         .as_deref()
         .map(|roles| config.select_asr_roles(Some(roles)))
         .transpose()?;
-    if requires_early_llm_probe(cli.command.as_ref()) {
+    if config.alignment.is_none() && requires_early_llm_probe(cli.command.as_ref()) {
         check_llm_at_startup(&config.llm)?;
     }
     let Some(command) = cli.command else {
@@ -403,12 +432,19 @@ fn execute() -> Result<i32> {
                 | ProjectAction::Control { project, .. }
                 | ProjectAction::Restore { project, .. }
                 | ProjectAction::CheckQuality { project }
+                | ProjectAction::Compact { project }
                 | ProjectAction::Run { project, .. }
                 | ProjectAction::Resume { project, .. }
                 | ProjectAction::Rerun { project, .. } => project,
             };
             let project = onboarding::output_path(&settings, Some(project), "project")?;
             match action {
+                ProjectAction::Compact { .. } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&project_storage::compact(&project)?)?
+                    );
+                }
                 ProjectAction::Plan { .. } => {
                     println!(
                         "{}",
@@ -465,20 +501,34 @@ fn execute() -> Result<i32> {
                     sequential_asr,
                     ..
                 } => {
+                    let language = recording_language_choice(cli.language, &config, &project)?;
                     return Ok(print_project_outcome(
                         &project,
-                        workflow::run_stage(
-                            &config,
-                            &project,
-                            step,
-                            input.as_deref(),
-                            sequential_asr,
-                        )?,
+                        if language.is_some() {
+                            workflow::run_stage_with_language(
+                                &config,
+                                &project,
+                                step,
+                                input.as_deref(),
+                                sequential_asr,
+                                language,
+                            )?
+                        } else {
+                            workflow::run_stage(
+                                &config,
+                                &project,
+                                step,
+                                input.as_deref(),
+                                sequential_asr,
+                            )?
+                        },
                     ));
                 }
                 ProjectAction::Status { .. } => {
                     let mut status = serde_json::to_value(workflow::status(&project)?)?;
                     status["quality"] = serde_json::to_value(quality::saved_summary(&project)?)?;
+                    status["storage"] =
+                        serde_json::json!({"compacted": project_storage::is_compacted(&project)?});
                     println!("{}", serde_json::to_string_pretty(&status)?);
                 }
                 ProjectAction::Resume {
@@ -486,11 +536,25 @@ fn execute() -> Result<i32> {
                     sequential_asr,
                     ..
                 } => {
-                    let outcome = match input {
-                        Some(input) => {
-                            workflow::resume_with_input(&config, &project, &input, sequential_asr)?
+                    let language = recording_language_choice(cli.language, &config, &project)?;
+                    let outcome = if let Some(language) = language {
+                        workflow::resume_with_language(
+                            &config,
+                            &project,
+                            input.as_deref(),
+                            sequential_asr,
+                            language,
+                        )?
+                    } else {
+                        match input {
+                            Some(input) => workflow::resume_with_input(
+                                &config,
+                                &project,
+                                &input,
+                                sequential_asr,
+                            )?,
+                            None => workflow::resume(&config, &project, sequential_asr)?,
                         }
-                        None => workflow::resume(&config, &project, sequential_asr)?,
                     };
                     return Ok(print_project_outcome(&project, outcome));
                 }
@@ -499,9 +563,20 @@ fn execute() -> Result<i32> {
                     sequential_asr,
                     ..
                 } => {
+                    let language = recording_language_choice(cli.language, &config, &project)?;
                     return Ok(print_project_outcome(
                         &project,
-                        workflow::rerun(&config, &project, &step, sequential_asr)?,
+                        if language.is_some() {
+                            workflow::rerun_with_language(
+                                &config,
+                                &project,
+                                &step,
+                                sequential_asr,
+                                language,
+                            )?
+                        } else {
+                            workflow::rerun(&config, &project, &step, sequential_asr)?
+                        },
                     ));
                 }
             }
@@ -511,16 +586,76 @@ fn execute() -> Result<i32> {
             output,
             sequential_asr,
         } => {
-            let name = if output.is_some() {
-                "project".to_owned()
-            } else {
-                project_name(&input, "transcript")?
-            };
-            let output = onboarding::output_path(&settings, output.as_deref(), &name)?;
-            return Ok(print_project_outcome(
-                &output,
-                pipeline::transcribe_outcome(&config, &input, &output, sequential_asr)?,
-            ));
+            ensure!(
+                input.len() == 1 || output.is_none(),
+                "--output requires exactly one recording; multiple recordings use separate audio-named projects"
+            );
+            let mut planned = std::collections::BTreeSet::new();
+            let mut projects = Vec::with_capacity(input.len());
+            for recording in &input {
+                let name = if output.is_some() {
+                    "project".to_owned()
+                } else {
+                    project_name(recording, "transcript")?
+                };
+                let mut destination = onboarding::output_path(&settings, output.as_deref(), &name)?;
+                if planned.contains(&destination) {
+                    let mut suffix = 2;
+                    loop {
+                        destination =
+                            onboarding::output_path(&settings, None, &format!("{name}-{suffix}"))?;
+                        if !planned.contains(&destination) && !destination.exists() {
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                }
+                planned.insert(destination.clone());
+                projects.push(destination);
+            }
+            let queued = input.len() > 1;
+            let mut exit_code = 0;
+            for (index, (recording, destination)) in input.iter().zip(&projects).enumerate() {
+                if process::interrupted() {
+                    return Ok(130);
+                }
+                if queued {
+                    eprintln!(
+                        "Queue {}/{}: {} -> {}",
+                        index + 1,
+                        input.len(),
+                        recording.display(),
+                        destination.display()
+                    );
+                }
+                let result = (|| -> Result<workflow::Outcome> {
+                    let language = recording_language_choice(cli.language, &config, destination)?;
+                    pipeline::transcribe_selected_with_language(
+                        &config,
+                        recording,
+                        destination,
+                        sequential_asr,
+                        None,
+                        None,
+                        language,
+                    )
+                })();
+                let code = match result {
+                    Ok(outcome) => print_project_outcome(destination, outcome),
+                    Err(error) if !queued => return Err(error),
+                    Err(error) => {
+                        eprintln!("error: {}: {error:#}", recording.display());
+                        1
+                    }
+                };
+                if code == 130 || process::interrupted() {
+                    return Ok(130);
+                }
+                if exit_code == 0 && code != 0 {
+                    exit_code = code;
+                }
+            }
+            return Ok(exit_code);
         }
         Action::BenchmarkAsr {
             input,
@@ -606,6 +741,30 @@ fn execute() -> Result<i32> {
     Ok(0)
 }
 
+fn recording_language_choice(
+    requested: Option<config::RecordingLanguage>,
+    config: &Config,
+    project: &Path,
+) -> Result<Option<config::RecordingLanguage>> {
+    if requested.is_some() || config.alignment.is_none() {
+        return Ok(requested);
+    }
+    if workflow::state_path(project).exists() {
+        let stored = workflow::status(project)?.recording_language;
+        if stored.is_some() {
+            return Ok(stored);
+        }
+    }
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let language = answer("Recording language (de, ru or mixed; stored for this project):")?;
+        return Ok(Some(
+            serde_json::from_value(serde_json::Value::String(language))
+                .context("recording language must be de, ru or mixed")?,
+        ));
+    }
+    Ok(None)
+}
+
 fn print_project_outcome(project: &Path, outcome: workflow::Outcome) -> i32 {
     match outcome {
         workflow::Outcome::StageComplete => {
@@ -628,25 +787,22 @@ fn print_project_outcome(project: &Path, outcome: workflow::Outcome) -> i32 {
         workflow::Outcome::PendingReview => {
             let quoted_project = project.to_string_lossy().replace('\'', "'\\''");
             eprintln!(
-                "Project is waiting for LLM review. Completed local results are saved at {}.\nResume with: shum project resume '{}'\nStart a fresh review with: shum project rerun '{}' --step review",
-                project.display(),
-                quoted_project,
-                quoted_project,
+                "Resume with: shum project resume '{}'\nStart a fresh review with: shum project rerun '{}' --step review",
+                quoted_project, quoted_project,
             );
             2
         }
         workflow::Outcome::Blocked => {
+            let quoted_project = project.to_string_lossy().replace('\'', "'\\''");
             eprintln!(
-                "Project is blocked; inspect the execution plan and events at {}.",
-                project.display()
+                "Inspect with: shum project plan '{}'\nRead events with: shum project events '{}'",
+                quoted_project, quoted_project,
             );
             3
         }
         workflow::Outcome::Interrupted => {
-            eprintln!(
-                "Project interrupted; checkpoints are saved at {}.",
-                project.display()
-            );
+            let quoted_project = project.to_string_lossy().replace('\'', "'\\''");
+            eprintln!("Resume with: shum project resume '{}'", quoted_project,);
             130
         }
     }
@@ -711,7 +867,7 @@ fn configure_llm(existing: &mut Llm) -> Result<()> {
                     "custom CLI must be a name in PATH or an absolute path"
                 );
                 let args = answer(
-                    "Review arguments as a JSON string array; prompt arrives on stdin, {output} and {model} are placeholders:",
+                    "Review arguments as a JSON string array; prompt arrives on stdin, {output}, {model} and {reasoning_effort} are placeholders:",
                 )?;
                 let probe_args = answer(
                     "Probe arguments as a JSON string array; technical prompt arrives on stdin, return exactly SHUM_READY on stdout:",
@@ -722,6 +878,7 @@ fn configure_llm(existing: &mut Llm) -> Result<()> {
                     enabled: true,
                     provider: LlmProvider::Custom,
                     model: None,
+                    reasoning_effort: None,
                     probe_args: Some(
                         serde_json::from_str(&probe_args)
                             .context("invalid probe arguments JSON")?,
@@ -740,6 +897,27 @@ fn configure_llm(existing: &mut Llm) -> Result<()> {
         if !matches!(choice.as_str(), "" | "keep") {
             let model = answer("LLM model (empty: use the CLI default):")?;
             candidate.model = (!model.is_empty()).then_some(model);
+            let effort = answer(
+                "Thinking effort (empty: CLI default; low/medium/high/xhigh, if supported by the model):",
+            )?;
+            ensure!(
+                effort.is_empty()
+                    || matches!(
+                        effort.as_str(),
+                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                    ),
+                "unsupported thinking effort"
+            );
+            candidate.reasoning_effort = (!effort.is_empty()).then_some(effort);
+            ensure!(
+                candidate.provider != LlmProvider::Custom
+                    || candidate.reasoning_effort.is_none()
+                    || candidate
+                        .args
+                        .iter()
+                        .any(|arg| arg.contains("{reasoning_effort}")),
+                "custom CLI arguments must include {{reasoning_effort}} when thinking effort is set"
+            );
         }
         let mut readiness = llm::readiness(&candidate);
         if readiness == llm::Readiness::NeedsLogin

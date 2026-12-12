@@ -84,6 +84,7 @@ struct Start {
     #[serde(default)]
     no_quality: bool,
     asr: Option<Vec<String>>,
+    language: Option<crate::config::RecordingLanguage>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +97,7 @@ struct Resume {
     #[serde(default)]
     no_quality: bool,
     asr: Option<Vec<String>>,
+    language: Option<crate::config::RecordingLanguage>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +111,7 @@ struct Stage {
     #[serde(default)]
     no_quality: bool,
     asr: Option<Vec<String>>,
+    language: Option<crate::config::RecordingLanguage>,
 }
 
 #[derive(Deserialize)]
@@ -228,15 +231,32 @@ fn workflow_outcome(exit_code: i32, step: Option<&str>) -> &'static str {
     }
 }
 
+fn diarization_outputs(project: &Path) -> Result<Value> {
+    if !project.join("workflow.json").is_file() {
+        return Ok(json!({"available": false, "reason": "project_not_initialized"}));
+    }
+    let paths = workflow::diarization_export_paths(project)?;
+    Ok(json!({
+        "available": paths.json.is_file() && paths.txt.is_file(),
+        "txt": paths.txt,
+        "json": paths.json,
+    }))
+}
+
 fn run(command: &mut Command, project: Option<&Path>, step: Option<&str>) -> ApiResult {
     let (exit_code, log_directory, stderr) =
         logs(command).map_err(|e| failure("execution_failed", format!("{e:#}")))?;
     if !matches!(exit_code, 0 | 2 | 3 | 130) {
+        let diarization = project
+            .map(diarization_outputs)
+            .transpose()
+            .map_err(|error| failure("invalid_project", format!("{error:#}")))?;
         return Err(Failure {
             code: "workflow_failed",
             message: stderr,
             data: Some(
-                json!({"exit_code":exit_code,"log_directory":log_directory,"project":project}),
+                json!({"exit_code":exit_code,"log_directory":log_directory,"project":project,
+                    "diarization_exports":diarization}),
             ),
         });
     }
@@ -259,8 +279,17 @@ fn run(command: &mut Command, project: Option<&Path>, step: Option<&str>) -> Api
             "error": format!("{error:#}")
         })),
     });
+    let diarization = project
+        .map(diarization_outputs)
+        .transpose()
+        .map_err(|error| failure("invalid_project", format!("{error:#}")))?;
+    let compacted = project
+        .map(crate::project_storage::is_compacted)
+        .transpose()
+        .map_err(|error| failure("invalid_project", format!("{error:#}")))?;
     Ok(
-        json!({"outcome":outcome,"exit_code":exit_code,"project":project,"step":step,"status":status,"exports":exports,"quality":quality,"log_directory":log_directory}),
+        json!({"outcome":outcome,"exit_code":exit_code,"project":project,"step":step,"status":status,"exports":exports,"quality":quality,"log_directory":log_directory,
+            "diarization_exports":diarization,"storage":{"compacted":compacted}}),
     )
 }
 
@@ -271,7 +300,7 @@ fn dispatch(request: &Request, installation: Option<&Path>, config: Option<&Path
             match context(installation, config) {
                 Ok((settings, config)) => Ok(json!({
                     "state":"configured", "installation":settings, "projects_dir":settings.projects_dir(),
-                    "steps":workflow::steps_for_roles(&config.asr_roles()), "model_verification":"not_checked",
+                    "steps":workflow::steps_for_mode(&config.asr_roles(), config.alignment.is_some(), config.processing.as_ref().is_some_and(crate::audio::ProcessingPlan::is_whole_file)), "model_verification":"not_checked",
                     "llm":{"enabled":config.llm.enabled,"provider":config.llm.provider,"access_checked":false},
                     "notice":"Configuration exists; models, environments and external CLI access require separate validation."
                 })),
@@ -359,6 +388,16 @@ fn dispatch(request: &Request, installation: Option<&Path>, config: Option<&Path
                 json!({"all_verified":checks.iter().all(|m| m["verified"] == true),"models":checks,"network_access":false}),
             )
         }
+        "project.compact" => {
+            let p: Project = params(&request.params)?;
+            let (settings, _) = context(installation, config)
+                .map_err(|e| failure("setup_required", format!("{e:#}")))?;
+            let project = onboarding::output_path(&settings, Some(&p.project), "project")
+                .map_err(|e| failure("invalid_params", format!("{e:#}")))?;
+            let report = crate::project_storage::compact(&project)
+                .map_err(|e| failure("compaction_failed", format!("{e:#}")))?;
+            Ok(json!({"project":project,"storage":report}))
+        }
         "project.status" => {
             let p: Project = params(&request.params)?;
             let (settings, _) = context(installation, config)
@@ -372,7 +411,14 @@ fn dispatch(request: &Request, installation: Option<&Path>, config: Option<&Path
                 .map_err(|e| failure("invalid_project", format!("{e:#}")))?;
             let quality = crate::quality::saved_summary(&path)
                 .map_err(|e| failure("invalid_quality_report", format!("{e:#}")))?;
-            Ok(json!({"project":path,"status":status,"exports":exports,"quality":quality}))
+            let diarization = diarization_outputs(&path)
+                .map_err(|error| failure("invalid_project", format!("{error:#}")))?;
+            let compacted = crate::project_storage::is_compacted(&path)
+                .map_err(|error| failure("invalid_project", format!("{error:#}")))?;
+            Ok(
+                json!({"project":path,"status":status,"exports":exports,"quality":quality,
+                "diarization_exports":diarization,"storage":{"compacted":compacted}}),
+            )
         }
         "project.plan" => {
             let p: Project = params(&request.params)?;
@@ -458,7 +504,7 @@ fn dispatch(request: &Request, installation: Option<&Path>, config: Option<&Path
         method @ ("workflow.start" | "workflow.resume" | "workflow.rerun" | "workflow.step") => {
             let (settings, configured) = context(installation, config)
                 .map_err(|e| failure("setup_required", format!("{e:#}")))?;
-            let (project, input, step, sequential, no_quality, asr) = match method {
+            let (project, input, step, sequential, no_quality, asr, language) = match method {
                 "workflow.start" => {
                     let p: Start = params(&request.params)?;
                     (
@@ -468,6 +514,7 @@ fn dispatch(request: &Request, installation: Option<&Path>, config: Option<&Path
                         p.sequential_asr,
                         p.no_quality,
                         p.asr,
+                        p.language,
                     )
                 }
                 "workflow.resume" => {
@@ -479,6 +526,7 @@ fn dispatch(request: &Request, installation: Option<&Path>, config: Option<&Path
                         p.sequential_asr,
                         p.no_quality,
                         p.asr,
+                        p.language,
                     )
                 }
                 _ => {
@@ -508,15 +556,33 @@ fn dispatch(request: &Request, installation: Option<&Path>, config: Option<&Path
                         p.sequential_asr,
                         p.no_quality,
                         p.asr,
+                        p.language,
                     )
                 }
             };
             let project = onboarding::output_path(&settings, Some(&project), "project")
                 .map_err(|e| failure("invalid_params", format!("{e:#}")))?;
+            if let Some(step) = &step {
+                let whole_file = if workflow::state_path(&project).exists() {
+                    workflow::status(&project)
+                        .map_err(|e| failure("invalid_project", format!("{e:#}")))?
+                        .whole_file()
+                } else {
+                    configured
+                        .processing
+                        .as_ref()
+                        .is_some_and(crate::audio::ProcessingPlan::is_whole_file)
+                };
+                workflow::ensure_supported_step(step, whole_file)
+                    .map_err(|e| failure("invalid_params", format!("{e:#}")))?;
+            }
             let mut child =
                 command(installation, config).map_err(|e| failure("execution_failed", e))?;
             if no_quality {
                 child.arg("--no-quality");
+            }
+            if let Some(language) = language {
+                child.arg("--language").arg(language.as_str());
             }
             if let Some(asr) = asr {
                 let roles = configured

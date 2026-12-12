@@ -2,6 +2,7 @@ use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -545,7 +546,19 @@ fn bundled_script<'a>(
             return Ok(None);
         };
         if contents != bundled_contents.as_bytes() {
-            return Ok(None);
+            let original_runtime = roots.iter().find_map(|root| {
+                let relative = script.strip_prefix(root.join("runtime")).ok()?;
+                let component = relative.components().next()?;
+                let runtime = root.join("runtime").join(component);
+                (script == runtime.join(directory).join(name)).then_some(runtime)
+            });
+            if !original_runtime
+                .map(|runtime| installation::runtime_has_original_contents(&runtime))
+                .transpose()?
+                .unwrap_or(false)
+            {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(name))
@@ -730,6 +743,15 @@ pub fn configure_models_at(config: &mut Config, path: &Path) -> Result<()> {
 
 fn production_model(config: &Config, spec: &ModelSpec) -> Option<&'static str> {
     if spec.role == "diarization" {
+        if config.diarization_engine().ok()? == "nemotron" {
+            return (config
+                .diarization
+                .script
+                .ends_with("adapters/diarization/nemotron_worker.py")
+                && spec.repo == models::NEMOTRON_REPO
+                && spec.revision == models::NEMOTRON_REVISION)
+                .then_some("Nemotron V3 Q8_0 (pinned CPU)");
+        }
         return config
             .diarization
             .script
@@ -1014,6 +1036,7 @@ pub fn onboard_with(options: &OnboardOptions) -> Result<Settings> {
         }
 
         configure_models_from_disk(&settings)?;
+        configure_native_runtime(&settings)?;
     }
     Ok(settings)
 }
@@ -1124,7 +1147,116 @@ fn fresh_config_for(settings: &Settings) -> Result<Config> {
     }
     config.diarization.script = runtime.join("adapters/diarization/main.py");
     config.diarization.program = environments.join("diarization/bin/python");
+    configure_nemotron(
+        &mut config,
+        &runtime,
+        settings
+            .installation_dir
+            .as_deref()
+            .unwrap_or(&settings.storage_dir),
+        &settings.models_dir(),
+    )?;
     Ok(config)
+}
+
+fn configure_nemotron(
+    config: &mut Config,
+    runtime: &Path,
+    storage: &Path,
+    models: &Path,
+) -> Result<()> {
+    config.diarization.engine = Some("nemotron".into());
+    config.diarization.script = runtime.join("adapters/diarization/nemotron_worker.py");
+    config.diarization.program = PathBuf::from("python3");
+    config.diarization.threads = 4;
+    config.diarization.args = vec![
+        "--native-program".into(),
+        storage
+            .join("runtime/native/nemotron/bin/nemo-speech")
+            .to_str()
+            .context("non-UTF8 native runtime path")?
+            .into(),
+        "--preset".into(),
+        "v3-offline".into(),
+    ];
+    let spec = config
+        .models
+        .iter_mut()
+        .find(|spec| spec.role == "diarization")
+        .context("missing diarization model")?;
+    spec.repo = models::NEMOTRON_REPO.into();
+    spec.revision = models::NEMOTRON_REVISION.into();
+    spec.path = models.join("diarization");
+    Ok(())
+}
+
+fn configure_native_runtime(settings: &Settings) -> Result<()> {
+    let config = Config::load(&config_path_for(settings)?)?;
+    if config.diarization_engine()? != "nemotron"
+        || config.diarization.script
+            != settings
+                .runtime_dir()?
+                .join("adapters/diarization/nemotron_worker.py")
+    {
+        return Ok(());
+    }
+    let spec = config.model("diarization");
+    let root = settings
+        .installation_dir
+        .as_deref()
+        .unwrap_or(&settings.storage_dir);
+    let destination = root.join("runtime/native/nemotron");
+    let expected = destination.join("bin/nemo-speech");
+    if !config
+        .diarization
+        .args
+        .windows(2)
+        .any(|args| args[0] == "--native-program" && Path::new(&args[1]) == expected)
+    {
+        eprintln!("Nemotron: custom native runtime path preserved; provision it manually.");
+        return Ok(());
+    }
+    if destination.exists() {
+        println!(
+            "Nemotron native runtime already present; adapter verifies provenance before inference."
+        );
+        return Ok(());
+    }
+    if !spec.path.join(models::NEMOTRON_FILE).is_file() {
+        println!("Nemotron runtime provisioning deferred until pinned weights are installed.");
+        return Ok(());
+    }
+    models::verify_local(spec)?;
+    print!(
+        "Download pinned Nemotron source, build CPU runtime and run a one-second local compatibility probe? [y/N]: "
+    );
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        println!(
+            "Native provisioning skipped; use the installed scripts/provision-nemotron.py before inference."
+        );
+        return Ok(());
+    }
+    let status = Command::new(&config.diarization.program)
+        .arg(
+            settings
+                .runtime_dir()?
+                .join("scripts/provision-nemotron.py"),
+        )
+        .arg("--destination")
+        .arg(&destination)
+        .arg("--model")
+        .arg(spec.path.join(models::NEMOTRON_FILE))
+        .arg("--allow-source-download")
+        .status()
+        .context("cannot start Nemotron native provisioning")?;
+    ensure!(
+        status.success(),
+        "Nemotron native provisioning failed with {status}"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1437,6 +1569,30 @@ fn onboard_with_locations_in(
         *path = rebase(path, old, &selected.projects);
     }
     let envs = selected.installation.join("runtime/environments");
+    if source_config.is_none() || reset_invalid {
+        let use_native = if io::stdin().is_terminal() {
+            print!("Diarization backend: Nemotron V3 CPU (recommended) or pyannote [nemotron]: ");
+            io::stdout().flush()?;
+            let mut answer = String::new();
+            io::stdin().lock().read_line(&mut answer)?;
+            let answer = answer.trim();
+            ensure!(
+                answer.is_empty() || matches!(answer, "nemotron" | "pyannote"),
+                "choose nemotron or pyannote"
+            );
+            answer != "pyannote"
+        } else {
+            true
+        };
+        if use_native {
+            configure_nemotron(
+                &mut config,
+                &runtime,
+                &selected.installation,
+                &selected.models,
+            )?;
+        }
+    }
     let roots: Vec<&Path> = previous
         .map(|old| {
             vec![
@@ -1445,6 +1601,20 @@ fn onboard_with_locations_in(
             ]
         })
         .unwrap_or_else(|| vec![selected.installation.as_path()]);
+    if let Some(alignment) = &mut config.alignment {
+        let worker = alignment.package_root.join("alignment/worker.py");
+        if bundled_script(
+            &worker,
+            "adapters/alignment",
+            &["worker.py"],
+            &roots,
+            source_config.as_deref().and_then(Path::parent),
+        )?
+        .is_some()
+        {
+            alignment.package_root = runtime.join("adapters");
+        }
+    }
     let engines = config
         .asr_roles()
         .into_iter()
@@ -1513,7 +1683,7 @@ fn onboard_with_locations_in(
     let diarization_script = bundled_script(
         &config.diarization.script,
         "adapters/diarization",
-        &["main.py", "onnx_worker.py"],
+        &["main.py", "onnx_worker.py", "nemotron_worker.py"],
         &roots,
         source_config.as_deref().and_then(Path::parent),
     )?;
@@ -1691,6 +1861,44 @@ pub fn validate_config_location(path: &Path, config: &Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_fresh_profile_is_pinned_and_legacy_custom_profile_is_preserved() {
+        let temp = project_temp();
+        let installed = settings(temp.path());
+        let fresh = fresh_config_for(&installed).unwrap();
+        assert_eq!(fresh.diarization_engine().unwrap(), "nemotron");
+        assert_eq!(fresh.diarization.threads, 4);
+        assert_eq!(fresh.model("diarization").repo, models::NEMOTRON_REPO);
+        assert_eq!(
+            fresh.model("diarization").revision,
+            models::NEMOTRON_REVISION
+        );
+        assert_eq!(
+            fresh.diarization.args[1],
+            installed
+                .storage_dir
+                .join("runtime/native/nemotron/bin/nemo-speech")
+                .to_str()
+                .unwrap()
+        );
+        let mut existing: Config = toml::from_str(installation::TEMPLATE).unwrap();
+        existing.diarization.engine = Some("pyannote".into());
+        existing.diarization.program = PathBuf::from("/custom/python");
+        existing.diarization.script = PathBuf::from("/custom/diarizer.py");
+        existing.diarization.args = vec!["--custom".into()];
+        let path = temp.path().join("existing.toml");
+        fs::write(&path, toml::to_string(&existing).unwrap()).unwrap();
+        let restored = config_for_onboarding(Some(&path), false).unwrap();
+        assert_eq!(restored.diarization, existing.diarization);
+        assert_eq!(
+            restored.model("diarization").repo,
+            existing.model("diarization").repo
+        );
+        assert_eq!(
+            restored.model("diarization").revision,
+            existing.model("diarization").revision
+        );
+    }
     use super::*;
 
     fn project_temp() -> tempfile::TempDir {
@@ -1838,6 +2046,52 @@ mod tests {
             );
             assert_eq!(installed.model(role).repo, format!("example/{role}"));
         }
+    }
+
+    #[test]
+    fn reinstall_refreshes_old_bundled_adapters_and_preserves_personal_data() {
+        let temp = project_temp();
+        let locations = Locations::under(&temp.path().join("installation"));
+        fs::create_dir_all(&locations.config).unwrap();
+        fs::create_dir_all(&locations.projects).unwrap();
+        fs::write(locations.projects.join("personal.txt"), "keep project").unwrap();
+        let old_runtime = installation::tests::old_runtime(&locations.installation);
+        let mut config: Config = toml::from_str(installation::TEMPLATE).unwrap();
+        for adapter in config.asr.values_mut() {
+            adapter.script = old_runtime.join("adapters/asr/main.py");
+            adapter.program = temp.path().join("custom-python");
+            adapter.threads = 7;
+        }
+        config.diarization.script = old_runtime.join("adapters/diarization/main.py");
+        config.diarization.program = temp.path().join("custom-python");
+        config.diarization.threads = 3;
+        for model in &mut config.models {
+            model.path = locations.models.join(&model.role);
+            model.revision = "0123456789abcdef0123456789abcdef01234567".into();
+        }
+        let config_path = locations.config.join("config.toml");
+        save_config(&config_path, &config).unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let settings =
+            onboard_with_locations_in(&locations, None, &temp.path().join("legacy")).unwrap();
+        let installed = Config::load(&config_path).unwrap();
+        let runtime = settings.runtime_dir().unwrap();
+        for (role, adapter) in &config.asr {
+            let mut expected = adapter.clone();
+            expected.script = runtime.join("adapters/asr/main.py");
+            assert_eq!(installed.asr(role), &expected);
+        }
+        let mut expected = config.diarization.clone();
+        expected.script = runtime.join("adapters/diarization/main.py");
+        assert_eq!(installed.diarization, expected);
+        assert!(installation::runtime_is_complete(&runtime).unwrap());
+        assert!(installation::runtime_has_original_contents(&old_runtime).unwrap());
+        assert_eq!(
+            fs::read_to_string(locations.projects.join("personal.txt")).unwrap(),
+            "keep project"
+        );
+        assert_eq!(installed.models, config.models);
+        assert_eq!(installed.llm, config.llm);
     }
 
     #[test]

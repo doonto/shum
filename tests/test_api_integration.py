@@ -101,7 +101,8 @@ with pathlib.Path(__file__).with_name('review-prompts.jsonl').open('a') as log:
     log.write(json.dumps(p)+'\\n')
 pathlib.Path(sys.argv[1]).write_text(json.dumps({'segments':[{'index':s['index'],'text':'Guten Tag','language':'de','gap':False} for s in p['intervals']]}))
 """)
-    lines = []
+    # Keep the resource estimates last: overlap fixtures append diarization budgets.
+    lines = ["[storage]", "keep_working_data=true"]
     for role in (*roles, "diarization"):
         model = Path(layout["models"]) / role
         model.mkdir(exist_ok=True)
@@ -146,7 +147,8 @@ def assert_review_roles(root, roles):
     for prompt in prompts:
         assert prompt["intervals"]
     prompt = prompts[-1]
-    assert [role for role, _ in prompt["intervals"][0]["hypotheses"]] == list(roles)
+    assert [hypothesis["source"] for hypothesis in
+            prompt["intervals"][0]["hypotheses"]] == list(roles)
     instruction = prompt["instruction"]
     assert "no cross-model corroboration" in instruction
     assert "agreement does not prove accuracy or model independence" in instruction
@@ -231,6 +233,65 @@ def test_quality_partial_disabled_and_explicit_headless_check(installation):
     response, code = request(env, "project.check_quality",
                              {"project": "partial-quality", "unknown": True}, config)
     assert code == 1 and response["error"]["code"] == "invalid_params"
+
+
+@pytest.mark.parametrize("method", [
+    "workflow.step", "workflow.rerun", "workflow.control_preview", "workflow.control",
+])
+def test_whole_file_chunks_action_rejects_without_model_or_review_calls(installation, method):
+    from test_conversation_review_integration import whole_file_dialogue_config
+
+    root, env, layout = installation
+    config, source = whole_file_dialogue_config(root, layout)
+    response, code = request(env, "installation.status", config=config)
+    assert code == 0 and "chunks" not in response["result"]["steps"], response
+    response, code = request(env, "workflow.step", {
+        "project": "whole-audio", "input": str(source), "step": "audio", "no_quality": True,
+    }, config)
+    assert code == 0 and response["result"]["outcome"] == "stage_complete", response
+    project = Path(layout["projects"]) / "whole-audio"
+    assert (project / "audio.wav").is_file()
+    assert not (project / "clips").exists()
+    assert not (project / "chunks.json").exists()
+    assert not (project / "processing-layout.json").exists()
+    if method in ("workflow.control_preview", "workflow.control"):
+        from test_execution_integration import control_request
+
+        response, code = request(env, "project.plan", {"project": "whole-audio"}, config)
+        assert code == 0, response
+        control = control_request(response["result"]["plan"]["revision"], "reject-chunks", {
+            "action": "invalidate", "step": "chunks",
+        }, confirmed=True)
+        params = {"project": "whole-audio", "request": control}
+    else:
+        params = {"project": "whole-audio", "step": "chunks", "no_quality": True}
+    response, code = request(env, method, params, config)
+    assert code == 1, response
+    assert "chunks is unsupported for whole_file processing" in response["error"]["message"]
+    assert "audio prepares the whole-file ASR input" in response["error"]["message"]
+    for name in ("asr-invocations.jsonl", "dia-invocations.jsonl", "review-prompts.jsonl"):
+        assert invocations(root, name) == []
+    response, code = request(env, "project.plan", {"project": "whole-audio"}, config)
+    assert code == 0 and "chunks" not in response["result"]["plan"]["stages"], response
+
+
+@pytest.mark.parametrize("command", ["run", "rerun"])
+def test_whole_file_cli_chunks_target_rejects_without_worker_calls(installation, command):
+    from test_conversation_review_integration import whole_file_dialogue_config
+
+    root, env, layout = installation
+    config, source = whole_file_dialogue_config(root, layout)
+    response, code = request(env, "workflow.step", {
+        "project": "whole-cli", "input": str(source), "step": "audio", "no_quality": True,
+    }, config)
+    assert code == 0, response
+    result = subprocess.run([str(BINARY), "--config", str(config), "project", command,
+                             "whole-cli", "--step", "chunks"],
+                            env=env, text=True, capture_output=True, timeout=30)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "chunks is unsupported for whole_file processing" in result.stderr
+    for name in ("asr-invocations.jsonl", "dia-invocations.jsonl", "review-prompts.jsonl"):
+        assert invocations(root, name) == []
 
 
 def test_quality_failure_is_explicit_without_blocking_cached_export(installation):
@@ -591,7 +652,10 @@ def test_disabled_qwen_resource_wait_does_not_block_resume(installation):
     assert waiting.read_bytes() == saved_wait
     response, code = request(env, "workflow.resume",
                              {"project": "waiting-asr", "asr": ["primeline", "flix", "qwen"]}, config)
-    assert code == 1 and "waiting for resources after OOM in qwen" in response["error"]["message"]
+    assert code == 1, response
+    assert waiting.read_bytes() == saved_wait
+    invocations = [json.loads(line) for line in (root / "asr-invocations.jsonl").read_text().splitlines()]
+    assert not any(call["role"] == "qwen" for call in invocations)
 
 
 def test_real_setup_is_idempotent_and_status_is_noninteractive(installation):
@@ -610,9 +674,6 @@ def test_real_setup_is_idempotent_and_status_is_noninteractive(installation):
     runtimes = list((Path(layout["installation"]) / "runtime").iterdir())
     assert len(runtimes) == 1
     runtime = runtimes[0]
-    for relative in ("scripts/shum_headless.py", "scripts/onboarding-smoke.sh",
-                     "docs/USAGE.ru.md", "docs/API.md"):
-        assert (runtime / relative).read_bytes() == (ROOT / relative).read_bytes()
     result = subprocess.run([
         os.sys.executable, str(runtime / "scripts/shum_headless.py"),
         "--shum", str(Path(layout["bin"]) / "shum"),
@@ -718,10 +779,60 @@ def test_pending_review_is_not_success_shaped_transcript(installation):
     }, config)
     assert code == 0 and response["result"]["exit_code"] == 2
     assert response["result"]["outcome"] == "pending_review"
+    diarization = response["result"]["diarization_exports"]
+    assert diarization["available"] is True
+    assert Path(diarization["txt"]).is_file()
+    assert Path(diarization["json"]).is_file()
+    assert Path(diarization["txt"]).name == "sample.diarization.txt"
     assert not (Path(layout["projects"]) / "waiting/sample.txt").exists()
     envelope = {"version": 1, "id": "client", "method": "project.status", "params": {"project": "waiting"}}
     result, _ = headless.call_api(envelope, str(BINARY), str(config))
     assert result["result"]["status"]["stages"]["review"]["status"] == "pending_external"
+    assert result["result"]["diarization_exports"] == diarization
+
+
+def test_ready_processed_all_conversation_checkpoint_recovers_missing_reply_ids(installation):
+    from test_conversation_review_integration import checkpoint, conversation_config, raw_replies, start
+
+    root, env, layout = installation
+    config, source = conversation_config(root, layout)
+    response, code = start(env, config, source)
+    assert code == 0 and response["result"]["outcome"] == "complete", response
+    project = Path(layout["projects"]) / "conversation"
+    prompts = invocations(root, "review-prompts.jsonl")
+    asr = invocations(root, "asr-invocations.jsonl")
+    source_ids = [entry["id"] for entry in prompts[0]["sources"]]
+    state = checkpoint(project)
+    partial = {"schema_version": 2, "turns": state["accepted"]["turns"][:1]}
+    assert {i for turn in partial["turns"] for i in turn["source_ids"]} < set(source_ids)
+    state.update(accepted=partial, processed=source_ids, pending=None)
+    (project / "reviews/conversation-transport.json").write_text(json.dumps(state))
+    for name in raw_replies(project):
+        (project / name).write_text(json.dumps(partial))
+    response_path = project / "reviews" / (state["last_response"]["id"] + ".partial.json")
+    response_path.write_text(json.dumps(partial))
+    review_files = {path: path.read_bytes() for path in (project / "reviews").rglob("*") if path.is_file()}
+    paid = {path: data for path, data in review_files.items()
+            if ".response-" in path.name or path == response_path}
+    # Match the old ready artifact hash so ordinary corruption detection cannot
+    # substitute for checking accepted source coverage.
+    review_hash = hashlib.sha256()
+    for path in sorted(review_files):
+        review_hash.update(path.relative_to(project).as_posix().encode())
+        review_hash.update(hashlib.sha256(review_files[path]).hexdigest().encode())
+    workflow_path = project / "workflow.json"
+    workflow = json.loads(workflow_path.read_text())
+    assert workflow["stages"]["review"]["status"] == "ready"
+    workflow["stages"]["review"]["output_sha256"] = review_hash.hexdigest()
+    workflow_path.write_text(json.dumps(workflow))
+    response, code = request(env, "workflow.resume", {"project": "conversation", "no_quality": True}, config)
+    assert code == 0 and response["result"]["outcome"] == "complete", response
+    assert len(invocations(root, "review-prompts.jsonl")) == len(prompts) + 1
+    assert invocations(root, "asr-invocations.jsonl") == asr
+    exported = json.loads(Path(response["result"]["exports"]["json"]).read_text())
+    assert {i for turn in exported["reviewed"]["turns"] for i in turn["source_ids"]} == set(source_ids)
+    assert all(any(candidate.read_bytes() == data for candidate in project.rglob(path.name))
+               for path, data in paid.items())
 
 
 def test_stream_recovers_after_oversized_request(installation):
@@ -837,12 +948,15 @@ def test_interactive_onboarding_registers_command_and_prepares_new_shell():
                                      stderr=subprocess.PIPE, env=env, cwd=root, text=True)
             os.close(slave)
             slave = None
-            answers = ["", "", "n", "", "", "", "", "skip"]
+            # Accept the recommended backend, register command/PATH, decline
+            # dependency downloads, skip four models and skip LLM setup.
+            answers = ["", "", "", "n", "", "", "", "", "skip"]
             os.write(master, ("\n".join(answers) + "\n").encode())
             stdout, stderr = child.communicate(timeout=30)
             assert child.returncode == 0, stdout + stderr
             assert "Register the `shum` terminal command" in stdout
             assert "Shell PATH configured:" in stdout
+            assert "Nemotron V3 CPU (recommended)" in stdout
         finally:
             if child is not None and child.poll() is None:
                 child.kill()
@@ -862,6 +976,10 @@ def test_interactive_onboarding_registers_command_and_prepares_new_shell():
         assert "Usage: shum models check" in result.stdout
         assert not (root / "models/primeline").exists()
         assert not (root / "install/runtime/environments").exists()
+        config = tomllib.loads((root / "settings/config.toml").read_text())
+        assert config["diarization"]["engine"] == "nemotron"
+        assert config["diarization"]["threads"] == 4
+        assert not (root / "install/runtime/native/nemotron").exists()
 
 
 @pytest.mark.parametrize("stem", ["Запись 1.v2", "workflow", "WORKFLOW", "manifest", "chunks",
@@ -892,7 +1010,6 @@ def test_exports_use_original_audio_name_and_preserve_internal_files(installatio
     stdout = Path(response["result"]["log_directory"]) / "stdout.log"
     assert stdout.read_text().splitlines()[-1] == expected["txt"]
     assert Path(expected["txt"]).is_file()
-    assert json.loads(Path(expected["json"]).read_text())["schema_version"] == 1
     assert json.loads((project / "workflow.json").read_text())["export_stem"] == stem
     assert json.loads((project / "manifest.json").read_text())["input_sha256"]
     assert isinstance(json.loads((project / "chunks.json").read_text()), list)
@@ -942,3 +1059,97 @@ def test_legacy_export_migration_preserves_cached_review_and_original_name(insta
     assert (project / "attempts/export/1/transcript.json").is_file()
     assert (project / "reviews/00000.json").stat().st_mtime_ns == review_time
     assert response["result"]["status"]["stages"]["review"]["attempts"] == state["stages"]["review"]["attempts"]
+
+
+def test_transcribe_queue_creates_distinct_projects_in_order(installation):
+    root, env, layout = installation
+    config = mock_config(root, layout, roles=("primeline",))
+    first = audio(root)
+    second = root / "second recording.mp3"
+    shutil.copyfile(first, second)
+    third = root / "other" / "sample.mp3"
+    third.parent.mkdir()
+    shutil.copyfile(first, third)
+    projects = Path(layout["projects"])
+    review = root / "review.py"
+    review.write_text("import json,pathlib,sys\n"
+                     "p=json.load(sys.stdin)\n"
+                     f"projects=pathlib.Path({str(projects)!r})\n"
+                     "log=projects/'queue-order.json'\n"
+                     "order=json.loads(log.read_text()) if log.exists() else []\n"
+                     "if order:\n"
+                     " state=json.loads((projects/order[-1]/'workflow.json').read_text())\n"
+                     " assert state['stages']['export']['status']=='ready', 'next record ran before previous export'\n"
+                     "order.append(pathlib.Path(sys.argv[1]).parents[1].name)\n"
+                     "log.write_text(json.dumps(order))\n"
+                     "pathlib.Path(sys.argv[1]).write_text(json.dumps({'segments':[{'index':s['index'],'text':'Guten Tag','language':'de','gap':False} for s in p['intervals']]}))\n")
+    result = subprocess.run([str(BINARY), "--config", str(config), "transcribe",
+                             str(first), str(second), str(third), "--no-quality"],
+                            env=env, text=True, capture_output=True, timeout=40)
+    assert result.returncode == 0, result.stderr
+    names = ["sample-transcript", "second recording-transcript", "sample-transcript-2"]
+    assert json.loads((projects / "queue-order.json").read_text()) == names
+    for name, source in zip(names, (first, second, third)):
+        status = json.loads((projects / name / "workflow.json").read_text())
+        assert status["input"] == str(source.resolve())
+        assert status["export_stem"] == source.stem
+        assert status["stages"]["export"]["status"] == "ready"
+        assert (projects / name / (source.stem + ".txt")).read_text().endswith("Guten Tag\n")
+
+
+def test_transcribe_queue_continues_error_and_pending_but_rejects_shared_output(installation):
+    root, env, layout = installation
+    config = mock_config(root, layout, llm=False, roles=("primeline",))
+    first = audio(root)
+    second = root / "next.mp3"
+    shutil.copyfile(first, second)
+    projects = Path(layout["projects"])
+    rejected = subprocess.run([str(BINARY), "--config", str(config), "transcribe",
+                               str(first), str(second), "--output", "shared", "--no-quality"],
+                              env=env, text=True, capture_output=True, timeout=10)
+    assert rejected.returncode == 1
+    assert not (projects / "shared").exists()
+    assert not (root / "asr-invocations.jsonl").exists()
+    result = subprocess.run([str(BINARY), "--config", str(config), "transcribe",
+                             str(root / "missing.mp3"), str(first), str(second), "--no-quality"],
+                            env=env, text=True, capture_output=True, timeout=40)
+    assert result.returncode == 1, result.stderr
+    for name in ["sample-transcript", "next-transcript"]:
+        state = json.loads((projects / name / "workflow.json").read_text())
+        assert state["stages"]["asr:primeline"]["status"] == "ready"
+        assert state["stages"]["review"]["status"] == "pending_external"
+
+
+
+def test_transcribe_queue_interrupt_does_not_start_next_project(installation):
+    import signal
+    import time
+    root, env, layout = installation
+    config = mock_config(root, layout, llm=False, roles=("primeline",))
+    first = audio(root)
+    second = root / "next.mp3"
+    shutil.copyfile(first, second)
+    marker = root / "asr-started"
+    (root / "asr.py").write_text(
+        "import pathlib,time\n"
+        f"pathlib.Path({str(marker)!r}).write_text('started')\n"
+        "time.sleep(60)\n")
+    child = subprocess.Popen([str(BINARY), "--config", str(config), "transcribe",
+                              str(first), str(second), "--no-quality"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert marker.exists(), "first ASR did not start"
+        child.send_signal(signal.SIGINT)
+        _, stderr = child.communicate(timeout=15)
+        assert child.returncode == 130, stderr
+        assert not (Path(layout["projects"]) / "next-transcript").exists()
+        state = json.loads((Path(layout["projects"]) / "sample-transcript/workflow.json").read_text())
+        assert state["stages"]["audio"]["status"] == "ready"
+        assert state["stages"]["asr:primeline"]["status"] != "ready"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()

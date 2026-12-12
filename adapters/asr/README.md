@@ -113,13 +113,14 @@ tokenizer/config files, derived weights and backend binaries. Files are
 checked before and after execution; this does not prove numerical
 conversion equivalence.
 
-Each run must use a new output directory and a deadline no greater than
-600 seconds. Preparation hashing is measured separately; the deadline
+This historical study helper requires a new output directory and a deadline no
+greater than 600 seconds. Preparation hashing is measured separately; the deadline
 starts before worker launch. The shared guard retains 4 GiB effective
 headroom, rejects growth in worker-tree swap, and stops on new system
 swap-out together with memory PSI full avg10 at least 1%. Global swap-out
 alone is telemetry. A successful speed gate requires all 67 windows
-strictly below 600 seconds; quality remains unverified without reference
+strictly below 600 seconds. This is the helper's historical gate, not a
+workflow acceptance criterion; quality remains unverified without reference
 text. Use a separately verified user-systemd memory/swap cap when running
 real models; the helper itself does not install or configure such a cap.
 

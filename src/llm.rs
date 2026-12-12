@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wait_timeout::ChildExt;
 
@@ -18,9 +19,28 @@ use crate::process::{self, OwnedProcess, TaskContext};
 
 const PROBE_PROMPT: &str = "Reply with exactly SHUM_READY. Do not call tools or read files.";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
-const REVIEW_TIMEOUT: Duration = Duration::from_secs(300);
 static READINESS_CACHE: OnceLock<Mutex<std::collections::HashMap<Vec<u8>, Readiness>>> =
     OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewTelemetry {
+    pub requested_model: Option<String>,
+    pub requested_reasoning_effort: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub usage: Option<TokenUsage>,
+}
+
+type UsageObserver<'a> = &'a dyn Fn(&ReviewTelemetry) -> Result<()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Readiness {
@@ -131,6 +151,10 @@ fn build_command(config: &Llm, output: Option<&Path>, cwd: Option<&Path>) -> Com
             if let Some(model) = &config.model {
                 cmd.arg("--model").arg(model);
             }
+            if let Some(effort) = &config.reasoning_effort {
+                cmd.arg("-c")
+                    .arg(format!("model_reasoning_effort=\"{effort}\""));
+            }
             cmd.arg("-");
         }
         LlmProvider::Copilot => {
@@ -147,14 +171,25 @@ fn build_command(config: &Llm, output: Option<&Path>, cwd: Option<&Path>) -> Com
             if let Some(model) = &config.model {
                 cmd.arg("--model").arg(model);
             }
-            // Copilot's -p flag takes the prompt as an argument. It does not
-            // accept stdin as a replacement for -p in noninteractive mode.
+            if let Some(effort) = &config.reasoning_effort {
+                cmd.arg("--reasoning-effort").arg(effort);
+            }
+            if let Some(output) = output {
+                cmd.arg("--usage-output-file")
+                    .arg(output.with_extension("provider-usage.json"));
+            }
+            // Noninteractive piped input avoids Linux's per-argument size limit
+            // for a whole-recording prompt; no prompt file or extra model call.
         }
         LlmProvider::Auto | LlmProvider::Custom => {
             for arg in &config.args {
                 let value = match output {
                     Some(path) => arg.replace("{output}", &path.to_string_lossy()),
                     None => arg.clone(),
+                };
+                let value = match &config.reasoning_effort {
+                    Some(effort) => value.replace("{reasoning_effort}", effort),
+                    None => value,
                 };
                 cmd.arg(match &config.model {
                     Some(model) => value.replace("{model}", model),
@@ -180,6 +215,126 @@ fn codex_message(stdout: &[u8]) -> Option<String> {
                 .flatten()
         })
         .next_back()
+}
+
+fn initial_telemetry(config: &Llm) -> ReviewTelemetry {
+    ReviewTelemetry {
+        requested_model: config.model.clone(),
+        requested_reasoning_effort: config.reasoning_effort.clone(),
+        model: None,
+        reasoning_effort: None,
+        usage: None,
+    }
+}
+
+fn validate_usage(usage: &TokenUsage) -> Result<()> {
+    ensure!(
+        usage
+            .cached_input_tokens
+            .is_none_or(|cached| cached <= usage.input_tokens),
+        "LLM cached input exceeds total input tokens"
+    );
+    Ok(())
+}
+
+fn merge_usage(total: &mut Option<TokenUsage>, usage: TokenUsage) -> Result<()> {
+    validate_usage(&usage)?;
+    if let Some(total) = total {
+        total.input_tokens = total
+            .input_tokens
+            .checked_add(usage.input_tokens)
+            .context("LLM input token count overflow")?;
+        total.output_tokens = total
+            .output_tokens
+            .checked_add(usage.output_tokens)
+            .context("LLM output token count overflow")?;
+        total.cached_input_tokens =
+            add_optional_tokens(total.cached_input_tokens, usage.cached_input_tokens)?;
+        total.cache_write_input_tokens = add_optional_tokens(
+            total.cache_write_input_tokens,
+            usage.cache_write_input_tokens,
+        )?;
+        total.reasoning_output_tokens =
+            add_optional_tokens(total.reasoning_output_tokens, usage.reasoning_output_tokens)?;
+    } else {
+        *total = Some(usage);
+    }
+    Ok(())
+}
+
+fn codex_telemetry(config: &Llm, stdout: &[u8]) -> Result<ReviewTelemetry> {
+    let mut telemetry = initial_telemetry(config);
+    for line in stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let event: Value = serde_json::from_slice(line).context("invalid Codex JSON event")?;
+        if event["type"] == "turn.completed"
+            && let Some(value) = event.get("usage").filter(|value| !value.is_null())
+        {
+            let usage: TokenUsage =
+                serde_json::from_value(value.clone()).context("invalid Codex token usage")?;
+            merge_usage(&mut telemetry.usage, usage)?;
+        }
+        if let Some(model) = event.get("model").and_then(Value::as_str) {
+            telemetry.model = Some(model.into());
+        }
+        if let Some(effort) = event.get("reasoning_effort").and_then(Value::as_str) {
+            telemetry.reasoning_effort = Some(effort.into());
+        }
+    }
+    Ok(telemetry)
+}
+
+fn add_optional_tokens(previous: Option<u64>, next: Option<u64>) -> Result<Option<u64>> {
+    match (previous, next) {
+        (Some(previous), Some(next)) => Ok(Some(
+            previous
+                .checked_add(next)
+                .context("LLM token count overflow")?,
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn copilot_telemetry(config: &Llm, bytes: &[u8]) -> Result<ReviewTelemetry> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Export {
+        current_model: Option<String>,
+        model_metrics: std::collections::BTreeMap<String, Metrics>,
+    }
+    #[derive(Deserialize)]
+    struct Metrics {
+        usage: Usage,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
+    }
+    let export: Export = serde_json::from_slice(bytes).context("invalid Copilot usage export")?;
+    let mut telemetry = initial_telemetry(config);
+    telemetry.model = export.current_model.or_else(|| {
+        (export.model_metrics.len() == 1)
+            .then(|| export.model_metrics.keys().next().cloned())
+            .flatten()
+    });
+    for metrics in export.model_metrics.values() {
+        let usage = TokenUsage {
+            input_tokens: metrics.usage.input_tokens,
+            output_tokens: metrics.usage.output_tokens,
+            cached_input_tokens: metrics.usage.cache_read_tokens,
+            cache_write_input_tokens: metrics.usage.cache_write_tokens,
+            reasoning_output_tokens: metrics.usage.reasoning_tokens,
+        };
+        merge_usage(&mut telemetry.usage, usage)?;
+    }
+    Ok(telemetry)
 }
 
 fn classify_error(stderr: &[u8], stdout: &[u8]) -> Readiness {
@@ -219,6 +374,7 @@ fn classify_error(stderr: &[u8], stdout: &[u8]) -> Readiness {
         "model does not exist",
         "model access",
         "model_not_found",
+        "from --model flag is not available",
     ]
     .iter()
     .any(|s| text.contains(s))
@@ -423,7 +579,7 @@ pub fn login(config: &Llm, consent: bool) -> Result<()> {
 /// Decisions schema before publishing or checkpointing it.
 #[cfg(test)]
 pub fn review(config: &Llm, prompt: &str, output: &Path, stderr: &Path) -> Result<()> {
-    review_observed(config, prompt, output, stderr, None)
+    review_observed(config, prompt, output, stderr, None, None).map(|_| ())
 }
 
 fn private_file(path: &Path) -> Result<File> {
@@ -443,7 +599,20 @@ pub fn review_observed(
     output: &Path,
     stderr: &Path,
     context: Option<&TaskContext>,
-) -> Result<()> {
+    on_usage: Option<UsageObserver<'_>>,
+) -> Result<ReviewTelemetry> {
+    review_observed_timed(config, prompt, output, stderr, context, on_usage, None)
+}
+
+pub fn review_observed_timed(
+    config: &Llm,
+    prompt: &str,
+    output: &Path,
+    stderr: &Path,
+    context: Option<&TaskContext>,
+    on_usage: Option<UsageObserver<'_>>,
+    on_request_elapsed: Option<&dyn Fn(Duration) -> Result<()>>,
+) -> Result<ReviewTelemetry> {
     ensure!(config.enabled, "LLM review is disabled");
     ensure!(
         !config.program.as_os_str().is_empty(),
@@ -479,10 +648,11 @@ pub fn review_observed(
     if output.exists() {
         fs::remove_file(&output)?;
     }
-    let mut command = build_command(config, Some(&output), Some(&cwd));
-    if provider(config) == LlmProvider::Copilot {
-        command.arg("--prompt").arg(prompt);
+    let usage_path = output.with_extension("provider-usage.json");
+    if usage_path.exists() {
+        fs::remove_file(&usage_path)?;
     }
+    let mut command = build_command(config, Some(&output), Some(&cwd));
     process::configure_owned_command(&mut command);
     // SAFETY: umask changes only the child before exec, keeping provider-created replies private.
     unsafe {
@@ -491,11 +661,12 @@ pub fn review_observed(
             Ok(())
         });
     }
-    let spawned = command
+    command
         .stdin(Stdio::piped())
         .stdout(private_file(&stdout_path)?)
-        .stderr(private_file(stderr)?)
-        .spawn();
+        .stderr(private_file(stderr)?);
+    let started = std::time::Instant::now();
+    let spawned = command.spawn();
     let child = match spawned {
         Ok(child) => child,
         Err(error) => {
@@ -510,18 +681,12 @@ pub fn review_observed(
         .stdin
         .take()
         .context("LLM stdin missing")?;
-    let send_stdin = provider(config) != LlmProvider::Copilot;
     let prompt = prompt.to_owned();
     let (send, written) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let result = if send_stdin {
-            stdin.write_all(prompt.as_bytes())
-        } else {
-            Ok(())
-        };
+        let result = stdin.write_all(prompt.as_bytes());
         let _ = send.send(result);
     });
-    let started = std::time::Instant::now();
     let status = (|| -> Result<_> {
         loop {
             if let Some(context) = context {
@@ -532,20 +697,37 @@ pub fn review_observed(
                 let status = owned.child_mut().wait()?;
                 break Ok(status);
             }
-            if started.elapsed() >= REVIEW_TIMEOUT {
-                owned.stop()?;
-                bail!("LLM timed out; see {}", stderr.display());
-            }
             thread::sleep(Duration::from_millis(40));
         }
     })();
+    let elapsed = started.elapsed();
+    let timing_result = on_request_elapsed
+        .map(|observer| observer(elapsed))
+        .transpose();
     let status = match status {
         Ok(status) => status,
         Err(error) => {
             let _ = fs::remove_file(&stdout_path);
+            timing_result?;
             return Err(error);
         }
     };
+    let telemetry = match provider(config) {
+        LlmProvider::Codex => codex_telemetry(config, &fs::read(&stdout_path)?)?,
+        LlmProvider::Copilot => {
+            let path = output.with_extension("provider-usage.json");
+            if path.exists() {
+                copilot_telemetry(config, &fs::read(&path)?)?
+            } else {
+                initial_telemetry(config)
+            }
+        }
+        _ => initial_telemetry(config),
+    };
+    if let Some(on_usage) = on_usage {
+        on_usage(&telemetry)?;
+    }
+    timing_result?;
     if !matches!(written.recv_timeout(Duration::from_secs(2)), Ok(Ok(()))) {
         let _ = fs::remove_file(&stdout_path);
         bail!("LLM did not consume the prompt; see {}", stderr.display());
@@ -568,13 +750,122 @@ pub fn review_observed(
     } else {
         fs::rename(&stdout_path, &output).context("LLM did not produce a response")?;
     }
-    Ok(())
+    Ok(telemetry)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn copilot_usage_uses_model_metrics_once_not_nested_cumulative_totals() {
+        let config = Llm::preset(LlmProvider::Copilot);
+        let report = copilot_telemetry(
+            &config,
+            br#"{
+            "currentModel":"model-b",
+            "lastCallInputTokens":99999,
+            "tokenDetails":{"input":{"tokenCount":99999}},
+            "modelMetrics":{
+                "model-a":{"usage":{"inputTokens":100,"outputTokens":25,
+                    "cacheReadTokens":40,"cacheWriteTokens":10,"reasoningTokens":5}},
+                "model-b":{"usage":{"inputTokens":200,"outputTokens":60,
+                    "cacheReadTokens":30,"cacheWriteTokens":50,"reasoningTokens":10}}
+            },
+            "agentMetrics":{"main":{"modelMetrics":{
+                "model-a":{"usage":{"inputTokens":100,"outputTokens":25}}
+            }}}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(report.model.as_deref(), Some("model-b"));
+        let usage = report.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (300, 85));
+        assert_eq!(usage.cached_input_tokens, Some(70));
+        assert_eq!(usage.cache_write_input_tokens, Some(60));
+        assert_eq!(usage.reasoning_output_tokens, Some(15));
+        assert!(report.reasoning_effort.is_none());
+    }
+
+    #[test]
+    fn provider_usage_never_turns_unknown_or_invalid_counters_into_zero() {
+        let config = Llm::preset(LlmProvider::Copilot);
+        assert!(copilot_telemetry(&config, b"{}").is_err());
+        assert!(
+            copilot_telemetry(
+                &config,
+                br#"{"modelMetrics":{
+            "model":{"usage":{"inputTokens":-1,"outputTokens":1}}
+        }}"#
+            )
+            .is_err()
+        );
+        let report = copilot_telemetry(
+            &config,
+            br#"{"modelMetrics":{
+            "model":{"usage":{"inputTokens":10,"outputTokens":2}}
+        }}"#,
+        )
+        .unwrap();
+        assert_eq!(report.usage.unwrap().cached_input_tokens, None);
+        let empty = copilot_telemetry(&config, br#"{"modelMetrics":{}}"#).unwrap();
+        assert!(empty.usage.is_none());
+        assert!(empty.model.is_none());
+    }
+
+    #[test]
+    fn codex_usage_sums_completed_turns_not_intermediate_snapshots() {
+        let mut config = Llm::preset(LlmProvider::Codex);
+        config.reasoning_effort = Some("low".into());
+        let report = codex_telemetry(
+            &config,
+            br#"{"type":"turn.started","usage":{"input_tokens":900,"output_tokens":900}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":25}}
+{"type":"item.completed","item":{"type":"agent_message","text":"final"}}
+{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":60}}
+"#,
+        )
+        .unwrap();
+        let usage = report.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (300, 85));
+        assert_eq!(usage.cached_input_tokens, Some(90));
+        assert_eq!(usage.reasoning_output_tokens, None);
+        assert_eq!(report.requested_reasoning_effort.as_deref(), Some("low"));
+        assert!(report.reasoning_effort.is_none());
+        assert!(codex_telemetry(&config, b"{bad json").is_err());
+        assert!(codex_telemetry(&config, br#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":11,"output_tokens":2}}"#).is_err());
+    }
+
+    #[test]
+    fn effort_and_usage_flags_are_sent_to_the_selected_provider() {
+        let mut config = Llm::preset(LlmProvider::Copilot);
+        config.reasoning_effort = Some("high".into());
+        let command = build_command(&config, Some(Path::new("/tmp/reply.txt")), None);
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["--reasoning-effort", "high"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["--usage-output-file", "/tmp/reply.provider-usage.json"])
+        );
+        config.provider = LlmProvider::Codex;
+        let command = build_command(&config, None, None);
+        assert!(
+            command
+                .get_args()
+                .any(|arg| arg == "model_reasoning_effort=\"high\"")
+        );
+        config.provider = LlmProvider::Custom;
+        config.args = vec!["--effort".into(), "{reasoning_effort}".into()];
+        let command = build_command(&config, None, None);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--effort", "high"]);
+    }
 
     #[test]
     fn probe_capture_reports_stream_read_errors() {
@@ -634,6 +925,10 @@ mod tests {
             ("connection refused", Readiness::Network),
             ("rate limit exceeded", Readiness::Quota),
             ("unsupported model", Readiness::UnsupportedModel),
+            (
+                "Model \"gpt-6.1-luna\" from --model flag is not available.",
+                Readiness::UnsupportedModel,
+            ),
             ("unknown option", Readiness::InvalidResponse),
             ("unknown failure", Readiness::Failed),
         ] {
@@ -651,6 +946,40 @@ mod tests {
         );
         let (_dir, config) = cli("cat >/dev/null; printf 'not the expected response'");
         assert_eq!(readiness(&config), Readiness::InvalidResponse);
+    }
+
+    #[test]
+    fn request_duration_excludes_slow_usage_persistence_even_on_provider_failure() {
+        for script in ["cat >/dev/null; printf '{}'", "cat >/dev/null; exit 1"] {
+            let (dir, mut config) = cli(script);
+            config.probe_args = None;
+            let elapsed = std::cell::Cell::new(None);
+            let usage_seen = std::cell::Cell::new(false);
+            let delay = Duration::from_millis(200);
+            let on_elapsed = |duration| {
+                elapsed.set(Some(duration));
+                Ok(())
+            };
+            let on_usage = |_: &ReviewTelemetry| {
+                assert!(elapsed.get().is_some());
+                thread::sleep(delay);
+                usage_seen.set(true);
+                Ok(())
+            };
+            let started = std::time::Instant::now();
+            let result = review_observed_timed(
+                &config,
+                "synthetic fixture",
+                &dir.path().join("review.json"),
+                &dir.path().join("stderr"),
+                None,
+                Some(&on_usage),
+                Some(&on_elapsed),
+            );
+            assert_eq!(result.is_err(), script.ends_with("exit 1"));
+            assert!(usage_seen.get());
+            assert!(started.elapsed() >= elapsed.get().unwrap() + delay);
+        }
     }
 
     #[test]
@@ -686,7 +1015,7 @@ mod tests {
             None,
         );
         let error =
-            review_observed(&config, "prompt", &output, &stderr, Some(&context)).unwrap_err();
+            review_observed(&config, "prompt", &output, &stderr, Some(&context), None).unwrap_err();
         assert!(error.is::<process::TaskCancelled>(), "{error:#}");
         assert!(!output.exists());
         assert!(!output.with_extension("stdout").exists());
