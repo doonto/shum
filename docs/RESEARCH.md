@@ -69,15 +69,16 @@ correct. The actual provider-side cause of that partial response is unknown.
 
 The original session's event log (`events.json.gz`) and a text rendering of it
 (`source-thread.log`) are retained outside this repository under
-`the private session archive` for historical recovery. They may
-contain private material and must not be committed. The first copy of this
-archive was lost; these files were rebuilt on 2026-12-12 from the predecessor
-thread's storage, which holds the only remaining source and disappears when
-that thread is deleted. The two text attachments of the original session are
-no longer present on this machine, so only their quoted content in the event
-log survives. Six tool outputs were truncated before archiving and no copy
-restores them. The archive is neither portable nor a complete experiment
-dataset.
+`the private session archive` for historical recovery, with the
+documentation audit thread exported as
+`the private audit export`. They may contain
+private material and must not be committed. The first copy of the session
+archive was lost; it was rebuilt on 2026-12-12 from the predecessor thread's
+storage, and both source threads were deleted afterwards, so these directories
+are the only copies. The two text attachments of the original session are no
+longer present on this machine, so only their quoted content in the event log
+survives. Six tool outputs were truncated before archiving and no copy restores
+them. The archive is neither portable nor a complete experiment dataset.
 
 ## Evidence needed next
 
