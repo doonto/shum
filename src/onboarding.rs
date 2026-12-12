@@ -1630,16 +1630,7 @@ fn onboard_with_locations_in(
         let bundled = bundled_script(
             &adapter.script,
             "adapters/asr",
-            &[
-                "main.py",
-                "flix_fast_worker.py",
-                "qwen_gguf_worker.py",
-                "primeline_onnx_worker.py",
-                "turbo_worker.py",
-                "turbo_ct2_worker.py",
-                "turbo_onnx_worker.py",
-                "qwen_native_worker.py",
-            ],
+            &["main.py", "primeline_onnx_worker.py"],
             &roots,
             source_config.as_deref().and_then(Path::parent),
         )?;
@@ -1683,7 +1674,7 @@ fn onboard_with_locations_in(
     let diarization_script = bundled_script(
         &config.diarization.script,
         "adapters/diarization",
-        &["main.py", "onnx_worker.py", "nemotron_worker.py"],
+        &["main.py", "nemotron_worker.py"],
         &roots,
         source_config.as_deref().and_then(Path::parent),
     )?;
@@ -1938,30 +1929,31 @@ mod tests {
     }
 
     #[test]
-    fn adopting_fast_flix_does_not_select_the_transformers_environment() {
+    fn adopting_the_onnx_worker_does_not_select_the_transformers_environment() {
         let temp = project_temp();
         let locations = Locations::under(&temp.path().join("installation"));
         fs::create_dir_all(&locations.config).unwrap();
         let mut config: Config = toml::from_str(installation::TEMPLATE).unwrap();
-        config.asr.get_mut("flix").unwrap().script = "adapters/asr/flix_fast_worker.py".into();
-        config.asr.get_mut("flix").unwrap().program =
-            "adapters/asr/.venv-flix-fast/bin/python".into();
+        config.asr.get_mut("primeline").unwrap().script =
+            "adapters/asr/primeline_onnx_worker.py".into();
+        config.asr.get_mut("primeline").unwrap().program =
+            "adapters/asr/.venv-primeline-onnx/bin/python".into();
         save_config(&locations.config.join("config.toml"), &config).unwrap();
         let settings =
             onboard_with_locations_in(&locations, None, &temp.path().join("legacy")).unwrap();
         let installed = Config::load(&config_path_for(&settings).unwrap()).unwrap();
         assert_eq!(
-            installed.asr("flix").program,
+            installed.asr("primeline").program,
             locations
                 .installation
-                .join("runtime/environments/flix-fast/bin/python")
+                .join("runtime/environments/primeline-onnx/bin/python")
         );
         assert_eq!(
-            installed.asr("flix").script,
+            installed.asr("primeline").script,
             settings
                 .runtime_dir()
                 .unwrap()
-                .join("adapters/asr/flix_fast_worker.py")
+                .join("adapters/asr/primeline_onnx_worker.py")
         );
     }
 
@@ -2101,7 +2093,7 @@ mod tests {
         fs::create_dir_all(&locations.config).unwrap();
         let old_script = locations
             .installation
-            .join("runtime/old/adapters/asr/turbo_worker.py");
+            .join("runtime/old/adapters/asr/custom_worker.py");
         fs::create_dir_all(old_script.parent().unwrap()).unwrap();
         fs::write(&old_script, "# locally customized worker\n").unwrap();
         let mut config: Config = toml::from_str(installation::TEMPLATE).unwrap();
@@ -2132,56 +2124,49 @@ mod tests {
         let locations = Locations::under(&temp.path().join("installation"));
         fs::create_dir_all(&locations.config).unwrap();
         let mut config: Config = toml::from_str(installation::TEMPLATE).unwrap();
-        for (role, script, environment, flag) in [
-            (
-                "primeline",
-                "primeline_onnx_worker.py",
-                "primeline-onnx",
-                "--onnx-model",
-            ),
-            ("flix", "turbo_worker.py", "turbo", "--ct2-model"),
-        ] {
-            let adapter = config.asr.get_mut(role).unwrap();
-            adapter.script = locations
-                .installation
-                .join("runtime/old/adapters/asr")
-                .join(script);
-            adapter.program = locations
-                .installation
-                .join("runtime/environments")
-                .join(environment)
-                .join("bin/python");
-            adapter.args = vec![
-                flag.into(),
-                temp.path().join(role).to_string_lossy().into_owned(),
-            ];
-        }
+        let (role, script, environment, flag) = (
+            "primeline",
+            "primeline_onnx_worker.py",
+            "primeline-onnx",
+            "--onnx-model",
+        );
+        let adapter = config.asr.get_mut(role).unwrap();
+        adapter.script = locations
+            .installation
+            .join("runtime/old/adapters/asr")
+            .join(script);
+        adapter.program = locations
+            .installation
+            .join("runtime/environments")
+            .join(environment)
+            .join("bin/python");
+        adapter.args = vec![
+            flag.into(),
+            temp.path().join(role).to_string_lossy().into_owned(),
+        ];
         save_config(&locations.config.join("config.toml"), &config).unwrap();
         let settings =
             onboard_with_locations_in(&locations, None, &temp.path().join("legacy")).unwrap();
         let installed = Config::load(&config_path_for(&settings).unwrap()).unwrap();
-        for (role, script, environment) in [
-            ("primeline", "primeline_onnx_worker.py", "primeline-onnx"),
-            ("flix", "turbo_worker.py", "turbo"),
-        ] {
-            assert_eq!(
-                installed.asr(role).script,
-                settings
-                    .runtime_dir()
-                    .unwrap()
-                    .join("adapters/asr")
-                    .join(script)
-            );
-            assert_eq!(
-                installed.asr(role).program,
-                locations
-                    .installation
-                    .join("runtime/environments")
-                    .join(environment)
-                    .join("bin/python")
-            );
-            assert_eq!(installed.asr(role).args, config.asr(role).args);
-        }
+        let (role, script, environment) =
+            ("primeline", "primeline_onnx_worker.py", "primeline-onnx");
+        assert_eq!(
+            installed.asr(role).script,
+            settings
+                .runtime_dir()
+                .unwrap()
+                .join("adapters/asr")
+                .join(script)
+        );
+        assert_eq!(
+            installed.asr(role).program,
+            locations
+                .installation
+                .join("runtime/environments")
+                .join(environment)
+                .join("bin/python")
+        );
+        assert_eq!(installed.asr(role).args, config.asr(role).args);
     }
 
     #[test]
@@ -2488,7 +2473,7 @@ mod tests {
         let mut incompatible = qwen.clone();
         incompatible.repo = "Qwen/Qwen3-ASR-1.7B".into();
         assert_eq!(production_model(&config, &incompatible), Some("Qwen3-ASR"));
-        config.asr.get_mut("qwen").unwrap().script = "adapters/asr/qwen_gguf_worker.py".into();
+        config.asr.get_mut("qwen").unwrap().script = "adapters/asr/custom_worker.py".into();
         assert!(production_model(&config, &qwen).is_none());
     }
 

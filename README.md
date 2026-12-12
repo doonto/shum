@@ -235,8 +235,8 @@ discarded by Flix VAD, and some answers changed across fresh runs.
 Neither VAD nor agreement establishes silence or hallucination. Quality
 remains unverified; no model was promoted to a production default.
 
-The follow-up [Qwen ONNX/OpenVINO experiment tools](adapters/asr/qwen_onnx_README.md)
-add a bounded source-weight audit. All 708 original BF16 tensors match
+A follow-up Qwen ONNX/OpenVINO experiment, whose tools are no longer
+bundled, added a bounded source-weight audit. All 708 original BF16 tensors match
 the 707 HF-packaged tensors bitwise after name mapping (the original
 tied LM head maps to the HF embedding table). This resolves the source
 parameter-identity question for those two pinned snapshots, not the
@@ -357,17 +357,14 @@ retention before completion when later rescans or stage reruns are required.
 
 ### Opt-in deployment of the speed-qualified ASR profile
 
-The selected local profile uses primeLine FP32 ONNX (one six-thread worker),
-Swiss German Turbo CTranslate2 INT8 (three six-thread workers, beam 3,
-standard temperature fallback and Silero VAD), and original Qwen3-ASR
-llama.cpp Q8_0 (16 threads, one server with four in-flight slots).
-Turbo occupies the existing `flix` workflow role; checkpoint and API role
-names do not change. This is an explicit local configuration, not a change
-to the default model set or a claim of verified accuracy.
+The selected local profile uses primeLine FP32 ONNX with one six-thread
+worker. Swiss German Turbo CTranslate2 and the Qwen3-ASR GGUF server were
+experiments: their workers are no longer bundled and no automated role
+selects them. This is an explicit local configuration, not a claim of
+verified accuracy.
 
-The portable runtime bundles [primeLine's production worker](adapters/asr/primeline_onnx_README.md)
-and [Turbo's production worker](adapters/asr/turbo_README.md), with separate
-pinned requirements. Keep original source snapshots, derived model assets,
+The portable runtime bundles primeLine's ONNX worker with its pinned
+requirements. Keep original source snapshots, derived model assets,
 native backend libraries and Python environments in the installation, not
 the source checkout. Their guides explain required provenance manifests.
 Use `resources.sequential_asr_roles = true` to run different models
@@ -384,7 +381,7 @@ clipping and rejects invalid intervals; it does not use the benchmark
 bridge's whole-window timestamp workaround. primeLine's decoder exposes
 only coarse window timing, which is reported explicitly.
 
-The fresh [Swiss German Turbo CTranslate2 repeats](adapters/asr/turbo_ct2_README.md)
+Fresh Swiss German Turbo CTranslate2 repeats (experimental code removed)
 passed the three-run speed gate with effective `int8_float32` and approximately
 6.10 GiB peak aggregate worker RSS. Empty windows were 0, 32, 40, 44 and 45
 in every run. Text differed from run 1 in 23 windows in run 2 and 19 in run 3;
@@ -394,9 +391,8 @@ protocol attempt rejected a raw decoder timestamp beyond its WAV bounds.
 The experimental bridge now reports honest whole-window intervals while
 retaining raw timing defects in diagnostics, not production utterance timing.
 
-The [Turbo ONNX comparison](adapters/asr/turbo_onnx_README.md) used locally
-exported FP32 encoder, decoder and cached-decoder graphs from the same pinned
-repository revision. Separating graph tracing from bounded external-weight
+The Turbo ONNX comparison, from the same pinned repository revision, used
+locally exported FP32 encoder, decoder and cached-decoder graphs. Separating graph tracing from bounded external-weight
 streaming succeeded after guarded monolithic export failures. Proper ORT
 optimization/prepacking and nonspinning pools reduced runtime overhead.
 The beam-only profile still failed decoding, not the 600-second timeout.
@@ -607,9 +603,9 @@ Fast decode consistently looped on window 23; fallback avoided the loop
 but varied its text and final temperature within a persistent worker,
 even with requested seed resets. Three fresh seeded workers returned the
 same fallback hypothesis instead. These are diagnostic observations,
-not verified quality or full-corpus performance. The [diagnostic helper and local review
-workflow](adapters/asr/flix_fast_README.md#repeatability-diagnostics) preserve
-these failures rather than count them as successes.
+not verified quality or full-corpus performance. The diagnostic helper kept
+these failures visible instead of counting them as successes; it is no longer
+bundled.
 
 `benchmark-asr --corpus-manifest CORPUS.json` can reuse the same verified
 67 clips without renormalizing them. For a manifest made by the helper,
@@ -625,7 +621,7 @@ installed. Use a separate benchmark config with LLM disabled for local
 engine experiments; the normal installation config remains unchanged.
 
 The next same-checkpoint engine candidate is ONNX Runtime through Optimum
-ONNX. A [read-only feasibility probe](adapters/asr/flix_onnx_README.md) found
+ONNX. A read-only feasibility probe, whose code is no longer bundled, found
 existing graphs without source-revision/precision provenance and
 insufficient headroom under conservative export/load estimates. A bounded
 streaming audit subsequently verified numerical BF16-to-FP32 identity

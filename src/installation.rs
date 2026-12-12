@@ -47,46 +47,6 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../adapters/asr/main.py"),
     ),
     (
-        "adapters/asr/flix_fast_common.py",
-        include_str!("../adapters/asr/flix_fast_common.py"),
-    ),
-    (
-        "adapters/asr/flix_fast_convert.py",
-        include_str!("../adapters/asr/flix_fast_convert.py"),
-    ),
-    (
-        "adapters/asr/flix_fast_worker.py",
-        include_str!("../adapters/asr/flix_fast_worker.py"),
-    ),
-    (
-        "adapters/asr/flix_onnx_probe.py",
-        include_str!("../adapters/asr/flix_onnx_probe.py"),
-    ),
-    (
-        "adapters/asr/flix_onnx_pilot.py",
-        include_str!("../adapters/asr/flix_onnx_pilot.py"),
-    ),
-    (
-        "adapters/asr/flix_onnx_audit.py",
-        include_str!("../adapters/asr/flix_onnx_audit.py"),
-    ),
-    (
-        "adapters/asr/flix_onnx_README.md",
-        include_str!("../adapters/asr/flix_onnx_README.md"),
-    ),
-    (
-        "scripts/flix_study.py",
-        include_str!("../scripts/flix_study.py"),
-    ),
-    (
-        "scripts/flix_matrix.py",
-        include_str!("../scripts/flix_matrix.py"),
-    ),
-    (
-        "scripts/asr_engine_study.py",
-        include_str!("../scripts/asr_engine_study.py"),
-    ),
-    (
         "scripts/shum_headless.py",
         include_str!("../scripts/shum_headless.py"),
     ),
@@ -96,10 +56,6 @@ const FILES: &[(&str, &str)] = &[
     ),
     ("docs/USAGE.ru.md", include_str!("../docs/USAGE.ru.md")),
     ("docs/API.md", include_str!("../docs/API.md")),
-    (
-        "adapters/asr/qwen_gguf_worker.py",
-        include_str!("../adapters/asr/qwen_gguf_worker.py"),
-    ),
     (
         "adapters/asr/primeline_onnx_worker.py",
         include_str!("../adapters/asr/primeline_onnx_worker.py"),
@@ -117,38 +73,6 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../adapters/asr/primeline_onnx_requirements.txt"),
     ),
     (
-        "adapters/asr/turbo_worker.py",
-        include_str!("../adapters/asr/turbo_worker.py"),
-    ),
-    (
-        "adapters/asr/turbo_ct2_worker.py",
-        include_str!("../adapters/asr/turbo_ct2_worker.py"),
-    ),
-    (
-        "adapters/asr/turbo_onnx_worker.py",
-        include_str!("../adapters/asr/turbo_onnx_worker.py"),
-    ),
-    (
-        "adapters/asr/turbo_README.md",
-        include_str!("../adapters/asr/turbo_README.md"),
-    ),
-    (
-        "adapters/asr/turbo_ct2_README.md",
-        include_str!("../adapters/asr/turbo_ct2_README.md"),
-    ),
-    (
-        "adapters/asr/turbo_onnx_README.md",
-        include_str!("../adapters/asr/turbo_onnx_README.md"),
-    ),
-    (
-        "adapters/asr/turbo_requirements.txt",
-        include_str!("../adapters/asr/turbo_requirements.txt"),
-    ),
-    (
-        "adapters/asr/qwen_native_worker.py",
-        include_str!("../adapters/asr/qwen_native_worker.py"),
-    ),
-    (
         "adapters/asr/pyproject.toml",
         include_str!("../adapters/asr/pyproject.toml"),
     ),
@@ -161,20 +85,8 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../adapters/asr/README.md"),
     ),
     (
-        "adapters/asr/flix_fast_README.md",
-        include_str!("../adapters/asr/flix_fast_README.md"),
-    ),
-    (
-        "adapters/asr/flix_fast_requirements.txt",
-        include_str!("../adapters/asr/flix_fast_requirements.txt"),
-    ),
-    (
         "adapters/diarization/main.py",
         include_str!("../adapters/diarization/main.py"),
-    ),
-    (
-        "adapters/diarization/onnx_worker.py",
-        include_str!("../adapters/diarization/onnx_worker.py"),
     ),
     (
         "adapters/diarization/requirements.txt",
@@ -355,14 +267,7 @@ pub fn repair_backup_path(destination: &Path) -> PathBuf {
 
 pub fn environment_name<'a>(role: &'a str, script: &Path) -> &'a str {
     match script.file_name().and_then(|name| name.to_str()) {
-        Some("flix_fast_worker.py") => "flix-fast",
-        Some("turbo_worker.py") => "turbo",
-        Some("turbo_ct2_worker.py") => "turbo-ct2",
-        Some("turbo_onnx_worker.py") => "turbo-onnx",
         Some("primeline_onnx_worker.py") => "primeline-onnx",
-        Some("qwen_gguf_worker.py") => "qwen-gguf",
-        Some("qwen_native_worker.py") => "qwen-native",
-        Some("onnx_worker.py") if role == "diarization" => "diarization-onnx",
         _ => role,
     }
 }
@@ -497,7 +402,7 @@ pub(super) mod tests {
         let mut digest = Sha256::new();
         for (name, contents) in FILES {
             // Simulate older adapter implementations and a file added later.
-            if *name == "adapters/asr/turbo_onnx_README.md"
+            if *name == "adapters/asr/primeline_onnx_README.md"
                 || name.starts_with("adapters/alignment/")
             {
                 continue;
@@ -579,18 +484,25 @@ pub(super) mod tests {
             .unwrap();
         let first = publish_runtime(temp.path()).unwrap();
         assert!(first.join("adapters/asr/uv.lock").is_file());
-        assert!(first.join("adapters/diarization/onnx_worker.py").is_file());
-        assert!(first.join("adapters/asr/flix_onnx_probe.py").is_file());
+        assert!(
+            first
+                .join("adapters/diarization/nemotron_worker.py")
+                .is_file()
+        );
+        assert!(first.join("adapters/alignment/worker.py").is_file());
         assert!(
             first
                 .join("adapters/asr/primeline_onnx_worker.py")
                 .is_file()
         );
-        assert!(first.join("adapters/asr/turbo_worker.py").is_file());
-        assert!(first.join("adapters/asr/turbo_requirements.txt").is_file());
-        assert!(first.join("adapters/asr/turbo_ct2_README.md").is_file());
-        assert!(first.join("adapters/asr/turbo_onnx_README.md").is_file());
-        assert!(first.join("scripts/flix_study.py").is_file());
+        assert!(first.join("adapters/asr/main.py").is_file());
+        assert!(
+            first
+                .join("adapters/asr/primeline_onnx_worker.py")
+                .is_file()
+        );
+        assert!(first.join("adapters/asr/README.md").is_file());
+        assert!(first.join("scripts/shum_headless.py").is_file());
         assert_eq!(publish_runtime(temp.path()).unwrap(), first);
         fs::remove_file(first.join(".complete")).unwrap();
         assert!(publish_runtime(temp.path()).is_err());
@@ -629,27 +541,7 @@ pub(super) mod tests {
             environment_name("primeline", Path::new("primeline_onnx_worker.py")),
             "primeline-onnx"
         );
-        assert_eq!(
-            environment_name("flix", Path::new("turbo_worker.py")),
-            "turbo"
-        );
         assert_eq!(environment_name("flix", Path::new("main.py")), "flix");
-        assert_eq!(
-            environment_name("meeting", Path::new("turbo_worker.py")),
-            "turbo"
-        );
-        assert_eq!(
-            environment_name("flix", Path::new("flix_fast_worker.py")),
-            "flix-fast"
-        );
-        assert_eq!(
-            environment_name("qwen", Path::new("qwen_gguf_worker.py")),
-            "qwen-gguf"
-        );
-        assert_eq!(
-            environment_name("diarization", Path::new("onnx_worker.py")),
-            "diarization-onnx"
-        );
         assert_eq!(
             asr_environment_name("meeting", Path::new("adapters/asr/main.py"), "whisper"),
             "whisper"
@@ -657,14 +549,6 @@ pub(super) mod tests {
         assert_eq!(
             asr_environment_name("flix", Path::new("adapters/asr/main.py"), "whisper"),
             "flix"
-        );
-        assert_eq!(
-            asr_environment_name(
-                "meeting",
-                Path::new("adapters/asr/turbo_worker.py"),
-                "whisper"
-            ),
-            "turbo"
         );
     }
 }
