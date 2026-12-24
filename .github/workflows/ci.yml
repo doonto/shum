@@ -73,9 +73,11 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - name: No personal paths or private locators
         run: |
+          # The workflow itself names the patterns it forbids, so skip it too.
           ! grep -rnE '/home/[a-z]|~/shum|@gmail\.com|\.copilot/|session-archives|thr_[a-z0-9]{10}' \
-            --exclude-dir=target --exclude=Cargo.lock \
-            --exclude-dir=.git .
+            --exclude-dir=target --exclude-dir=.git --exclude-dir=.venv \
+            --exclude-dir=__pycache__ --exclude-dir=.pytest_cache \
+            --exclude=Cargo.lock --exclude=ci.yml .
       - name: Bundled runtime list matches the distribution script
         run: |
           python - <<'PY'
