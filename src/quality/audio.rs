@@ -140,7 +140,8 @@ impl Accumulator {
             peak_dbfs: dbfs(self.peak),
             rms_dbfs: rms.and_then(dbfs),
             zero_signal: self.peak == 0.0,
-            near_zero_fraction: (self.count > 0).then_some(self.near_zero as f64 / self.count as f64),
+            near_zero_fraction: (self.count > 0)
+                .then_some(self.near_zero as f64 / self.count as f64),
             full_scale_fraction: (self.count > 0)
                 .then_some(self.full_scale as f64 / self.count as f64),
             low_rms: rms.map(|value| value <= 10_f64.powf(settings.low_rms_dbfs / 20.0)),
