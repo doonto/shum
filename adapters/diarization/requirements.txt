@@ -6,6 +6,6 @@
 # declares a different torch floor (see adapters/asr/pyproject.toml) because it
 # runs in its own environment.
 pyannote.audio>=4.0.7,<5
-torch==2.11.0
+torch==2.13.0
 torchaudio==2.11.0
 torchcodec==0.17.0
