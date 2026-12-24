@@ -21,6 +21,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Rust lint
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Rust tests
         run: cargo test --locked
       - name: Minimum supported Rust version
